@@ -48,6 +48,90 @@ impl MemFile {
     }
 }
 
+// ---- The rest of Nim's memfiles API ----
+
+/// Nim's `FileMode` for `memfiles.open`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// `fmRead`: read-only; the file must exist.
+    Read,
+    /// `fmReadWrite`: read/write; the file must exist.
+    ReadWrite,
+    /// `fmReadWriteExisting` is `ReadWrite`; `fmWrite`/`fmReadWrite` with `newFileSize`: create or truncate to a size.
+    CreateWithSize(u64),
+}
+
+/// A read/write mapping (Nim: `MemFile` opened with `fmReadWrite`).
+pub struct MemFileMut {
+    file: File,
+    map: memmap2::MmapMut,
+}
+
+impl MemFileMut {
+    /// Nim: `memfiles.open(path, mode, newFileSize = ...)`.
+    pub fn open(path: &Path, mode: Mode) -> io::Result<Self> {
+        let file = match mode {
+            Mode::CreateWithSize(n) => {
+                let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
+                f.set_len(n)?;
+                f
+            }
+            Mode::ReadWrite => std::fs::OpenOptions::new().read(true).write(true).open(path)?,
+            Mode::Read => return Err(io::Error::new(io::ErrorKind::InvalidInput, "use MemFile::open for read-only")),
+        };
+        // SAFETY: the caller owns the file for the life of the map; another process truncating it is undefined.
+        let map = unsafe { memmap2::MmapMut::map_mut(&file)? };
+        Ok(Self { file, map })
+    }
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        &self.map
+    }
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.map
+    }
+    /// Nim: `flush`. Write dirty pages back to the file.
+    pub fn flush(&self) -> io::Result<()> {
+        self.map.flush()
+    }
+    /// Nim: `resize`. Change the file size and remap.
+    pub fn resize(&mut self, new_size: u64) -> io::Result<()> {
+        self.map.flush()?;
+        self.file.set_len(new_size)?;
+        // SAFETY: as in `open`.
+        self.map = unsafe { memmap2::MmapMut::map_mut(&self.file)? };
+        Ok(())
+    }
+}
+
+/// Nim: `memSlices` / `lines`. Split a mapped text into lines on `\n`, dropping a trailing `\r` (and no empty last line).
+pub fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = data;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let (line, next) = match rest.iter().position(|&b| b == b'\n') {
+            Some(i) => (&rest[..i], &rest[i + 1..]),
+            None => (rest, &rest[rest.len()..]),
+        };
+        rest = next;
+        Some(line.strip_suffix(b"\r").unwrap_or(line))
+    })
+}
+
+/// Nim: `memfiles.open(..., mappedSize, offset)`: map only `[offset, offset+len)`; `offset` must be a multiple of the page size.
+pub fn open_range(path: &Path, offset: u64, len: usize) -> io::Result<Mmap> {
+    let f = File::open(path)?;
+    // SAFETY: read-only map of a range.
+    unsafe { memmap2::MmapOptions::new().offset(offset).len(len).map(&f) }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     Sequential,
@@ -148,6 +232,40 @@ mod tests {
         assert_eq!(mf.as_slice(), &std::fs::read(&p).unwrap()[..]);
         mf.prefetch(0, 4096);
         mf.advise(Access::Sequential);
+        let _ = std::fs::remove_file(p);
+    }
+
+
+    #[test]
+    fn create_write_flush_resize_roundtrip() {
+        let p = std::env::temp_dir().join(format!("x3mem-memfile-rw-{}", std::process::id()));
+        let mut m = MemFileMut::open(&p, Mode::CreateWithSize(8)).unwrap();
+        m.as_mut_slice().copy_from_slice(b"abcdefgh");
+        m.flush().unwrap();
+        m.resize(12).unwrap();
+        m.as_mut_slice()[8..].copy_from_slice(b"WXYZ");
+        m.flush().unwrap();
+        drop(m);
+        assert_eq!(std::fs::read(&p).unwrap(), b"abcdefghWXYZ");
+        let m2 = MemFileMut::open(&p, Mode::ReadWrite).unwrap();
+        assert_eq!(m2.len(), 12);
+        assert!(MemFileMut::open(&p, Mode::Read).is_err());
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn lines_split_like_nim() {
+        let v: Vec<&[u8]> = lines(b"a\r\nbb\n\nccc").collect();
+        assert_eq!(v, vec![&b"a"[..], b"bb", b"", b"ccc"]);
+        assert_eq!(lines(b"x\n").count(), 1);
+        assert_eq!(lines(b"").count(), 0);
+    }
+
+    #[test]
+    fn range_maps_only_that_part() {
+        let p = temp("range", 20_000);
+        let r = open_range(&p, 4096, 100).unwrap();
+        assert_eq!(&r[..], &std::fs::read(&p).unwrap()[4096..4196]);
         let _ = std::fs::remove_file(p);
     }
 

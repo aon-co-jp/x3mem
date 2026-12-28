@@ -316,3 +316,4 @@ Apache-2.0
 ### メモリーマップドファイル(`src/memfiles.rs`、`x3mem-diskbench`)(2026-12-28)
 Nim の `std/memfiles`(Web 検索で見つけたもの)に当たる Rust 版です。ファイルをバイト列のように割り当て、OS が SSD/HDD から必要な分だけ、バッファへのコピーなしで読み込みます。`MemFile::open`、`advise(Sequential|Random)`、`prefetch(start, len)`(Unix のみ。Windows では何もしません)。`x3mem-diskbench FILE` は、通常の読み込み・mmap の順番読み・mmap の 4 KiB ランダム読みの速さを測ります。
 正直な限界: mmap はディスクそのものを速くはしません。コピーをなくし、OS の先読みを使えるだけで、キャッシュにないページへのランダムアクセスは SSD/HDD を待ちます。ここで実行した試験は Linux の VM 上の 512 MiB のファイルだけで、出た数字(GB/s)は OS のキャッシュの速さで、ディスクの速さではありません。コードが動くことの確認にしかなりません。数字を使う前に、空きメモリーより大きいファイルで、あなたの PC で測ってください。
+移植の範囲(2026-12-28): 読み取り専用の `MemFile` のほかに、`MemFileMut` が Nim の読み書き open・`newFileSize`(作成/切り詰め)・`flush`・`resize` を、`lines()` が `memSlices`/`lines`(`\n` で分割、末尾の `\r` を除く)を、`open_range` がオフセット・サイズ指定の割り当てを移植しています。未移植: 生のハンドルに対する `mapMem`/`unmapMem` と、上記以外の open のフラグ。Linux でのみ試験済み(7件)です。
