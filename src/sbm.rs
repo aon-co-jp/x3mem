@@ -270,3 +270,149 @@ mod tests {
         assert!(placement_value(&x, &value, 0.5) >= placement_value(&naive, &value, 0.5));
     }
 }
+    let mut v = 0.0;
+    for i in 0..x.len() {
+        if x[i] {
+            v += value[i];
+            if i + 1 < x.len() && x[i + 1] {
+                v += pair_bonus;
+            }
+        }
+    }
+    v
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Engram-style placement (DeepSeek, arXiv 2601.07372 "Conditional Memory via Scalable Lookup").
+// Engram's lookup tables are addressed deterministically from token ids, so they need not sit in
+// VRAM: they can live in host RAM or on disk and be prefetched. This planner is an independent,
+// simplified sketch of that idea for loading ordinary models; it does NOT implement Engram itself
+// and nothing here is measured. 実測はまだ無い。
+// ---------------------------------------------------------------------------------------------
+
+/// Where one tensor group lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
+    Vram,
+    Ram,
+    Disk,
+}
+
+/// A tensor group. `lookup` = read by index from token ids (embedding / n-gram tables: a few rows per
+/// token, so it is cheap to leave in slow memory); otherwise dense (every row used each step).
+#[derive(Clone, Debug)]
+pub struct Group {
+    pub name: String,
+    pub bytes: f64,
+    pub lookup: bool,
+}
+
+/// Plan: dense groups compete for VRAM through the SBM placement (value = bytes, so hot dense data
+/// wins), lookup groups go to RAM first, then disk. Dense groups that miss VRAM go to RAM, then disk.
+pub fn plan_tiers(groups: &[Group], vram: f64, ram: f64, prm: Params) -> Vec<Tier> {
+    let n = groups.len();
+    let mut tier = vec![Tier::Disk; n];
+    let dense: Vec<usize> = (0..n).filter(|&i| !groups[i].lookup).collect();
+    let size: Vec<f64> = dense.iter().map(|&i| groups[i].bytes.max(1.0)).collect();
+    let value: Vec<f64> = size.clone();
+    let x = place_layers(&size, &value, vram, 0.0, prm);
+    let mut ram_left = ram;
+    for (k, &i) in dense.iter().enumerate() {
+        if x[k] {
+            tier[i] = Tier::Vram;
+        }
+    }
+    // dense overflow first (read every step), then lookup tables
+    let mut rest: Vec<usize> = dense.iter().cloned().filter(|&i| tier[i] != Tier::Vram).collect();
+    rest.extend((0..n).filter(|&i| groups[i].lookup));
+    for i in rest {
+        if groups[i].bytes <= ram_left {
+            tier[i] = Tier::Ram;
+            ram_left -= groups[i].bytes;
+        }
+    }
+    tier
+}
+
+#[cfg(test)]
+mod engram_tests {
+    use super::*;
+
+    #[test]
+    fn lookup_tables_leave_vram_to_dense_layers() {
+        let g = vec![
+            Group { name: "embed".into(), bytes: 40.0, lookup: true },
+            Group { name: "l0".into(), bytes: 10.0, lookup: false },
+            Group { name: "l1".into(), bytes: 10.0, lookup: false },
+            Group { name: "l2".into(), bytes: 10.0, lookup: false },
+        ];
+        let t = plan_tiers(&g, 30.0, 60.0, Params::default());
+        assert_eq!(t[0], Tier::Ram);
+        assert!(t[1..].iter().all(|&x| x == Tier::Vram));
+    }
+
+    #[test]
+    fn overflow_goes_to_disk_when_ram_is_short() {
+        let g = vec![
+            Group { name: "embed".into(), bytes: 40.0, lookup: true },
+            Group { name: "l0".into(), bytes: 10.0, lookup: false },
+        ];
+        let t = plan_tiers(&g, 5.0, 20.0, Params::default());
+        assert_eq!(t, vec![Tier::Disk, Tier::Ram]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brute(p: &Qubo) -> f64 {
+        let mut best = f64::INFINITY;
+        for m in 0u32..(1 << p.n) {
+            let x: Vec<bool> = (0..p.n).map(|i| m >> i & 1 == 1).collect();
+            best = best.min(p.eval(&x));
+        }
+        best
+    }
+
+    #[test]
+    fn matches_brute_force_on_small_random_qubo() {
+        let mut r = Rng(12345);
+        let mut ok = 0;
+        for _ in 0..10 {
+            let n = 12;
+            let mut p = Qubo::new(n);
+            for i in 0..n {
+                for j in i..n {
+                    p.add(i, j, r.next() * 2.0 - 1.0);
+                }
+            }
+            let (_, f) = solve(&p, Params::default());
+            if (f - brute(&p)).abs() < 1e-9 {
+                ok += 1;
+            }
+        }
+        assert!(ok >= 9, "found optimum in {ok}/10");
+    }
+
+    #[test]
+    fn placement_respects_capacity_and_beats_naive_prefix() {
+        let size: Vec<f64> = (0..24).map(|i| 1.0 + (i % 5) as f64).collect();
+        let value: Vec<f64> = (0..24).map(|i| 1.0 + ((i * 7) % 11) as f64).collect();
+        let cap = 30.0;
+        let x = place_layers(&size, &value, cap, 0.5, Params::default());
+        let used: f64 = (0..24).filter(|&i| x[i]).map(|i| size[i]).sum();
+        assert!(used <= cap);
+        // naive: fill from the first layer until full
+        let mut naive = vec![false; 24];
+        let mut u = 0.0;
+        for i in 0..24 {
+            if u + size[i] <= cap {
+                naive[i] = true;
+                u += size[i];
+            }
+        }
+        assert!(placement_value(&x, &value, 0.5) >= placement_value(&naive, &value, 0.5));
+    }
+}
