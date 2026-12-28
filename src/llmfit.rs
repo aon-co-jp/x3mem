@@ -1,0 +1,290 @@
+//! LLM fit judgement shared by the Windows tray and the macOS tool. Pure logic, no OS calls.
+#![allow(dead_code)]
+
+pub fn gib(mib: u64) -> String {
+    format!("{:.1} GiB", mib as f64 / 1024.0)
+}
+
+/// Where a model of a given size would run, fastest first.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Fit {
+    /// Fits in free VRAM (with working space).
+    Vram,
+    /// Fits in VRAM plus free real memory: layers are split, no disk paging.
+    VramAndRam,
+    /// Fits only if the virtual memory (page file) is used: loads, but pages to disk and is slow.
+    NeedsVirtual,
+    /// Does not fit even with the page file; `missing_mib` more would be needed.
+    TooBig { missing_mib: u64 },
+}
+
+/// Working space on top of the weights (context cache, buffers): 10 %.
+pub fn model_need_mib(model_mib: u64) -> u64 {
+    model_mib + model_mib / 10
+}
+
+/// Judge a model of `model_mib` MiB against free VRAM, free real memory and free virtual memory (all MiB).
+/// A rough guide: it does not know the quantisation scheme, the runtime or what else is running.
+pub fn fit(model_mib: u64, vram_free: u64, ram_avail: u64, virt_avail: u64) -> Fit {
+    let need = model_need_mib(model_mib);
+    if need <= vram_free {
+        Fit::Vram
+    } else if need <= vram_free.saturating_add(ram_avail) {
+        Fit::VramAndRam
+    } else if need <= vram_free.saturating_add(ram_avail).saturating_add(virt_avail) {
+        Fit::NeedsVirtual
+    } else {
+        Fit::TooBig { missing_mib: need - vram_free.saturating_add(ram_avail).saturating_add(virt_avail) }
+    }
+}
+
+/// Extra page file to add so the model fits, rounded up to whole GiB, or None when it already fits or the
+/// extra would exceed `max_add` (the tray's maximum for this PC).
+pub fn recommended_add_mib(model_mib: u64, vram_free: u64, ram_avail: u64, virt_avail: u64, max_add: u32) -> Option<u32> {
+    match fit(model_mib, vram_free, ram_avail, virt_avail) {
+        Fit::TooBig { missing_mib } => {
+            let rounded = missing_mib.div_ceil(1024) * 1024;
+            (rounded <= max_add as u64).then_some(rounded.max(256) as u32)
+        }
+        _ => None,
+    }
+}
+
+/// What this PC has, all sizes in MiB.
+#[derive(Debug, Clone, Copy)]
+pub struct Spec {
+    /// GPU-side memory bandwidth in GB/s (assumed).
+    pub gpu_gbps: f64,
+    /// RAM bandwidth in GB/s when known (Apple unified memory); None = estimate from the CPU.
+    pub ram_gbps: Option<f64>,
+    pub ram_avail: u64,
+    pub virt_avail: u64,
+    /// Free VRAM of the first NVIDIA GPU; None when it could not be read.
+    pub vram_free: Option<u64>,
+    /// Windows "shared GPU memory": the part of system RAM the GPU driver may borrow. It is carved out
+    /// of RAM, so it does not add capacity; it is only an estimate (half of RAM).
+    pub shared_vram: u64,
+    pub cores: u32,
+    pub avx2: bool,
+    pub avx512: bool,
+}
+
+/// Rough 4-bit model sizes in GiB (by parameter count; MoE models need all weights in memory).
+/// (name, size GiB, GiB read per token). Dense models read everything; MoE models read only the active experts.
+pub const MODELS: [(&str, f64, f64); 10] = [
+    ("Llama 3.2 3B", 2.0, 2.0),
+    ("Qwen2.5 7B", 4.7, 4.7),
+    ("Llama 3.1 8B", 4.9, 4.9),
+    ("gpt-oss 20B (MoE)", 13.0, 2.5),
+    ("Qwen2.5 32B", 20.0, 20.0),
+    ("Llama 3.3 70B", 43.0, 43.0),
+    ("gpt-oss 120B (MoE)", 65.0, 3.5),
+    ("Qwen3 235B-A22B (MoE)", 140.0, 13.0),
+    ("Llama 3.1 405B", 230.0, 230.0),
+    ("DeepSeek-R1 671B (MoE)", 400.0, 22.0),
+];
+
+/// Assumed memory bandwidths in GB/s. These are guesses, not measurements.
+pub const VRAM_GBPS: f64 = 300.0;
+pub const DISK_GBPS: f64 = 2.0;
+
+/// Assumed RAM bandwidth from the CPU: ~3 GB/s per physical-ish core, 20..80, halved without AVX2.
+pub fn cpu_gbps(cores: u32, avx2: bool) -> f64 {
+    let bw = (cores as f64 / 2.0 * 3.0).clamp(20.0, 80.0);
+    if avx2 { bw } else { bw / 2.0 }
+}
+
+/// Estimated tokens per second: each token reads the whole model once, from VRAM first, then RAM, then the page file.
+pub fn tokens_per_sec(model_mib: u64, active_ratio: f64, sp: &Spec) -> f64 {
+    let need = model_need_mib(model_mib) as f64;
+    let v = (sp.vram_free.unwrap_or(0) as f64).min(need);
+    let r = (sp.ram_avail as f64).min(need - v);
+    let d = (need - v - r).max(0.0);
+    let gb = |mib: f64| mib / 1024.0;
+    let t = gb(v) / sp.gpu_gbps + gb(r) / sp.ram_gbps.unwrap_or_else(|| cpu_gbps(sp.cores, sp.avx2)) + gb(d) / DISK_GBPS;
+    let t = t * active_ratio;
+    if t <= 0.0 { 0.0 } else { 1.0 / t }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pick {
+    pub name: &'static str,
+    pub gib: f64,
+    pub fit: Fit,
+    pub tok_s: f64,
+}
+
+pub fn judge(name: &'static str, g: f64, active: f64, sp: &Spec) -> Pick {
+    let m = (g * 1024.0) as u64;
+    Pick { name, gib: g, fit: fit(m, sp.vram_free.unwrap_or(0), sp.ram_avail, sp.virt_avail), tok_s: tokens_per_sec(m, active / g, sp) }
+}
+
+/// Up to three different models, each bigger than the one before: the biggest that runs comfortably (>=10 tok/s), the biggest that is usable
+/// (>=1 tok/s), and the biggest that fits at all (possibly very slow).
+pub fn recommend(sp: &Spec) -> Vec<(&'static str, Pick)> {
+    let mut all: Vec<Pick> = MODELS.iter().map(|(n, g, a)| judge(n, *g, *a, sp)).collect();
+    all.sort_by(|a, b| a.gib.partial_cmp(&b.gib).unwrap());
+    let mut out: Vec<(&'static str, Pick)> = Vec::new();
+    for (label, min_tok) in [("快適 / comfortable", 10.0), ("実用 / usable", 1.0), ("最大 / largest that fits", 0.0)] {
+        let best = all
+            .iter()
+            .rev()
+            .find(|p| !matches!(p.fit, Fit::TooBig { .. }) && p.tok_s >= min_tok && out.last().map_or(true, |(_, q)| p.gib > q.gib));
+        if let Some(p) = best {
+            out.push((label, p.clone()));
+        }
+    }
+    out
+}
+
+pub fn speed_word(t: f64) -> &'static str {
+    if t >= 10.0 { "速い / fast" } else if t >= 3.0 { "使える / usable" } else if t >= 0.5 { "遅い / slow" } else { "ほぼ動かない / barely moves" }
+}
+
+pub fn fit_label(f: Fit, add_hint: Option<u32>) -> String {
+    match f {
+        Fit::Vram => "◎ VRAMに載る(速い) / fits in VRAM (fast)".to_string(),
+        Fit::VramAndRam => "○ VRAM+実メモリーに載る / fits in VRAM + RAM".to_string(),
+        Fit::NeedsVirtual => "△ 仮想メモリーを使えば載る(遅い) / fits with the page file (slow)".to_string(),
+        Fit::TooBig { missing_mib } => match add_hint {
+            Some(add) => format!(
+                "× 今は載らない。仮想メモリーを +{} にすれば載る / does not fit now; add {} of page file",
+                gib(add as u64),
+                gib(add as u64)
+            ),
+            None => format!("× この PC の上限でも載らない(あと {}) / does not fit even at the maximum (short by {})", gib(missing_mib), gib(missing_mib)),
+        },
+    }
+}
+
+/// The text of the "will my LLM fit" report.
+pub fn fit_report(sp: &Spec, max_add: u32) -> String {
+    let v = sp.vram_free.unwrap_or(0);
+    let mut out = format!(
+        "空き実メモリー {} / 空き仮想メモリー {} / 空きVRAM {} / 共有GPUメモリー(推定) {} / CPU {}スレッド{}\n\
+         Free RAM / page file / VRAM / shared GPU memory (estimate) / CPU threads{}\n\n",
+        gib(sp.ram_avail),
+        gib(sp.virt_avail),
+        sp.vram_free.map(gib).unwrap_or_else(|| "不明(nvidia-smi なし)".into()),
+        gib(sp.shared_vram),
+        sp.cores,
+        format!(" / AVX2 {} / AVX-512 {}", if sp.avx2 { "あり" } else { "なし" }, if sp.avx512 { "あり" } else { "なし" }),
+        format!(" (AVX2 {}, AVX-512 {})", if sp.avx2 { "yes" } else { "no" }, if sp.avx512 { "yes" } else { "no" }),
+    );
+    out.push_str("おすすめ / Recommended\n");
+    let rec = recommend(sp);
+    if rec.is_empty() {
+        out.push_str("  この PC では最小のモデルも載りません / not even the smallest model fits\n");
+    }
+    for (label, p) in &rec {
+        out.push_str(&format!("  {label}: {} (約{} GiB, 約{:.1} トークン/秒, {})\n", p.name, p.gib, p.tok_s, speed_word(p.tok_s)));
+    }
+    out.push_str("\n全モデル / All models\n");
+    let mut all: Vec<Pick> = MODELS.iter().map(|(n, g, a)| judge(n, *g, *a, sp)).collect();
+    all.sort_by(|a, b| a.gib.partial_cmp(&b.gib).unwrap());
+    for p in &all {
+        let m = (p.gib * 1024.0) as u64;
+        let hint = recommended_add_mib(m, v, sp.ram_avail, sp.virt_avail, max_add);
+        out.push_str(&format!("  {} ({} GiB): {}\n", p.name, p.gib, fit_label(p.fit, hint)));
+    }
+    out.push_str(
+        "\n注意 / Notes: 共有GPUメモリーは実メモリーの一部で、容量は増えません。速度は帯域の仮定値からの概算です(実測ではありません)。MoEは使う部分だけ読むとして計算しています。\n\
+         Shared GPU memory is part of RAM and adds no capacity. Speeds are estimates from assumed bandwidths, not measurements.\n",
+    );
+    out
+}
+
+// ---- Apple Silicon unified memory ----
+
+/// Memory the GPU may wire on Apple Silicon when `iogpu.wired_limit_mb` is 0 (system default), in MiB.
+/// Community reports: about 75 % on Macs above 36 GiB (48 of 64 GiB, 96 of 128 GiB), about two thirds on smaller ones.
+/// This is an estimate; the real value is read from `sysctl iogpu.wired_limit_mb` / Metal's
+/// `recommendedMaxWorkingSetSize` when available.
+pub fn default_wired_limit_mib(total_mib: u64) -> u64 {
+    if total_mib <= 36 * 1024 { total_mib * 2 / 3 } else { total_mib * 3 / 4 }
+}
+
+/// Memory to leave for macOS and other programs when raising the wired limit, in MiB.
+/// Community advice: 5 / 6 / 8 GiB on 16 / 24 / 32 GiB Macs, 8-40 GiB (about 10 %) above that.
+pub fn mac_reserve_mib(total_mib: u64) -> u64 {
+    const G: u64 = 1024;
+    if total_mib <= 16 * G { 5 * G } else if total_mib <= 24 * G { 6 * G } else if total_mib <= 32 * G { 8 * G } else { (total_mib / 10).clamp(8 * G, 40 * G) }
+}
+
+/// Value for `sudo sysctl iogpu.wired_limit_mb=N`: total minus the reserve.
+pub fn recommended_wired_limit_mib(total_mib: u64) -> u64 {
+    total_mib.saturating_sub(mac_reserve_mib(total_mib))
+}
+
+/// Published peak memory bandwidth in GB/s by chip name (Apple's figures); None for unknown chips.
+pub fn apple_chip_gbps(brand: &str) -> Option<f64> {
+    let b = brand.to_ascii_lowercase();
+    let table: [(&str, f64); 16] = [
+        ("m4 max", 546.0), ("m4 pro", 273.0), ("m3 ultra", 819.0), ("m3 max", 400.0), ("m3 pro", 150.0),
+        ("m2 ultra", 800.0), ("m2 max", 400.0), ("m2 pro", 200.0), ("m1 ultra", 800.0), ("m1 max", 400.0),
+        ("m1 pro", 200.0), ("m4", 120.0), ("m3", 100.0), ("m2", 100.0), ("m1", 68.0), ("m5", 150.0),
+    ];
+    table.iter().find(|(k, _)| b.contains(k)).map(|(_, v)| *v)
+}
+
+/// A Spec for an Apple Silicon Mac: the GPU and CPU share one pool, so "VRAM" is the GPU-wired part of it
+/// and counts once, not twice. `free_mib` is free memory now, `wired_limit_mib` the GPU limit in force.
+pub fn apple_spec(free_mib: u64, wired_limit_mib: u64, swap_free_mib: u64, cores: u32, gbps: f64) -> Spec {
+    // The model can use at most the GPU limit with the GPU; the rest of free memory is reachable by the CPU.
+    let gpu_part = wired_limit_mib.min(free_mib);
+    Spec {
+        gpu_gbps: gbps,
+        ram_gbps: Some(gbps),
+        ram_avail: free_mib.saturating_sub(gpu_part),
+        virt_avail: swap_free_mib,
+        vram_free: Some(gpu_part),
+        shared_vram: 0,
+        cores,
+        avx2: true,
+        avx512: false,
+    }
+}
+
+#[cfg(test)]
+mod apple_tests {
+    use super::*;
+
+    #[test]
+    fn reserve_and_limit_follow_the_published_advice() {
+        const G: u64 = 1024;
+        assert_eq!(recommended_wired_limit_mib(16 * G), 11 * G);
+        assert_eq!(recommended_wired_limit_mib(32 * G), 24 * G);
+        assert_eq!(recommended_wired_limit_mib(128 * G), 128 * G - 128 * G / 10);
+        // 512 GiB machine leaves 40 GiB, as in the 472 GiB example
+        assert_eq!(recommended_wired_limit_mib(512 * G), 472 * G);
+        assert_eq!(default_wired_limit_mib(64 * G), 48 * G);
+        assert_eq!(default_wired_limit_mib(128 * G), 96 * G);
+    }
+
+    #[test]
+    fn chip_bandwidth_matches_the_longest_name_first() {
+        assert_eq!(apple_chip_gbps("Apple M4 Max"), Some(546.0));
+        assert_eq!(apple_chip_gbps("Apple M3 Ultra"), Some(819.0));
+        assert_eq!(apple_chip_gbps("Apple M2 Pro"), Some(200.0));
+        assert_eq!(apple_chip_gbps("Apple M4"), Some(120.0));
+        assert_eq!(apple_chip_gbps("Intel Core i9"), None);
+    }
+
+    #[test]
+    fn apple_memory_counts_once() {
+        const G: u64 = 1024;
+        // 64 GiB Mac, 60 GiB free, default GPU limit 48 GiB: 70B (43*1.1 = 47.3) runs fully on the GPU side
+        let sp = apple_spec(60 * G, 48 * G, 20 * G, 12, 400.0);
+        assert_eq!(sp.vram_free, Some(48 * G));
+        assert_eq!(sp.ram_avail, 12 * G);
+        let p = judge("Llama 3.3 70B", 43.0, 43.0, &sp);
+        assert_eq!(p.fit, Fit::Vram);
+        assert!(p.tok_s > 5.0 && p.tok_s < 10.0, "{}", p.tok_s);
+        // 128 GiB Mac, 110 GiB free: the 120B MoE (71.5 GiB with working space) is split at a 56 GiB limit
+        // but runs entirely on the GPU side once the limit is raised to 100 GiB
+        let low = judge("gpt-oss 120B (MoE)", 65.0, 3.5, &apple_spec(110 * G, 56 * G, 0, 12, 400.0));
+        let high = judge("gpt-oss 120B (MoE)", 65.0, 3.5, &apple_spec(110 * G, 100 * G, 0, 12, 400.0));
+        assert_eq!(low.fit, Fit::VramAndRam);
+        assert_eq!(high.fit, Fit::Vram);
+    }
+}

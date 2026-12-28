@@ -63,10 +63,6 @@ fn parse_edition_id(reg_output: &str) -> String {
         .to_string()
 }
 
-fn gib(mib: u64) -> String {
-    format!("{:.1} GiB", mib as f64 / 1024.0)
-}
-
 /// Tooltip / menu header text from byte counts (virtual = page-file part of the commit limit).
 fn status_text(phys_total: u64, phys_avail: u64, virt_total: u64, virt_avail: u64) -> (String, String) {
     const MIB: u64 = 1024 * 1024;
@@ -76,190 +72,9 @@ fn status_text(phys_total: u64, phys_avail: u64, virt_total: u64, virt_avail: u6
     )
 }
 
-/// Where a model of a given size would run, fastest first.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum Fit {
-    /// Fits in free VRAM (with working space).
-    Vram,
-    /// Fits in VRAM plus free real memory: layers are split, no disk paging.
-    VramAndRam,
-    /// Fits only if the virtual memory (page file) is used: loads, but pages to disk and is slow.
-    NeedsVirtual,
-    /// Does not fit even with the page file; `missing_mib` more would be needed.
-    TooBig { missing_mib: u64 },
-}
-
-/// Working space on top of the weights (context cache, buffers): 10 %.
-fn model_need_mib(model_mib: u64) -> u64 {
-    model_mib + model_mib / 10
-}
-
-/// Judge a model of `model_mib` MiB against free VRAM, free real memory and free virtual memory (all MiB).
-/// A rough guide: it does not know the quantisation scheme, the runtime or what else is running.
-fn fit(model_mib: u64, vram_free: u64, ram_avail: u64, virt_avail: u64) -> Fit {
-    let need = model_need_mib(model_mib);
-    if need <= vram_free {
-        Fit::Vram
-    } else if need <= vram_free.saturating_add(ram_avail) {
-        Fit::VramAndRam
-    } else if need <= vram_free.saturating_add(ram_avail).saturating_add(virt_avail) {
-        Fit::NeedsVirtual
-    } else {
-        Fit::TooBig { missing_mib: need - vram_free.saturating_add(ram_avail).saturating_add(virt_avail) }
-    }
-}
-
-/// Extra page file to add so the model fits, rounded up to whole GiB, or None when it already fits or the
-/// extra would exceed `max_add` (the tray's maximum for this PC).
-fn recommended_add_mib(model_mib: u64, vram_free: u64, ram_avail: u64, virt_avail: u64, max_add: u32) -> Option<u32> {
-    match fit(model_mib, vram_free, ram_avail, virt_avail) {
-        Fit::TooBig { missing_mib } => {
-            let rounded = missing_mib.div_ceil(1024) * 1024;
-            (rounded <= max_add as u64).then_some(rounded.max(256) as u32)
-        }
-        _ => None,
-    }
-}
-
-/// What this PC has, all sizes in MiB.
-#[derive(Debug, Clone, Copy)]
-struct Spec {
-    ram_avail: u64,
-    virt_avail: u64,
-    /// Free VRAM of the first NVIDIA GPU; None when it could not be read.
-    vram_free: Option<u64>,
-    /// Windows "shared GPU memory": the part of system RAM the GPU driver may borrow. It is carved out
-    /// of RAM, so it does not add capacity; it is only an estimate (half of RAM).
-    shared_vram: u64,
-    cores: u32,
-    avx2: bool,
-    avx512: bool,
-}
-
-/// Rough 4-bit model sizes in GiB (by parameter count; MoE models need all weights in memory).
-/// (name, size GiB, GiB read per token). Dense models read everything; MoE models read only the active experts.
-const MODELS: [(&str, f64, f64); 10] = [
-    ("Llama 3.2 3B", 2.0, 2.0),
-    ("Qwen2.5 7B", 4.7, 4.7),
-    ("Llama 3.1 8B", 4.9, 4.9),
-    ("gpt-oss 20B (MoE)", 13.0, 2.5),
-    ("Qwen2.5 32B", 20.0, 20.0),
-    ("Llama 3.3 70B", 43.0, 43.0),
-    ("gpt-oss 120B (MoE)", 65.0, 3.5),
-    ("Qwen3 235B-A22B (MoE)", 140.0, 13.0),
-    ("Llama 3.1 405B", 230.0, 230.0),
-    ("DeepSeek-R1 671B (MoE)", 400.0, 22.0),
-];
-
-/// Assumed memory bandwidths in GB/s. These are guesses, not measurements.
-const VRAM_GBPS: f64 = 300.0;
-const DISK_GBPS: f64 = 2.0;
-
-/// Assumed RAM bandwidth from the CPU: ~3 GB/s per physical-ish core, 20..80, halved without AVX2.
-fn cpu_gbps(cores: u32, avx2: bool) -> f64 {
-    let bw = (cores as f64 / 2.0 * 3.0).clamp(20.0, 80.0);
-    if avx2 { bw } else { bw / 2.0 }
-}
-
-/// Estimated tokens per second: each token reads the whole model once, from VRAM first, then RAM, then the page file.
-fn tokens_per_sec(model_mib: u64, active_ratio: f64, sp: &Spec) -> f64 {
-    let need = model_need_mib(model_mib) as f64;
-    let v = (sp.vram_free.unwrap_or(0) as f64).min(need);
-    let r = (sp.ram_avail as f64).min(need - v);
-    let d = (need - v - r).max(0.0);
-    let gb = |mib: f64| mib / 1024.0;
-    let t = gb(v) / VRAM_GBPS + gb(r) / cpu_gbps(sp.cores, sp.avx2) + gb(d) / DISK_GBPS;
-    let t = t * active_ratio;
-    if t <= 0.0 { 0.0 } else { 1.0 / t }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct Pick {
-    name: &'static str,
-    gib: f64,
-    fit: Fit,
-    tok_s: f64,
-}
-
-fn judge(name: &'static str, g: f64, active: f64, sp: &Spec) -> Pick {
-    let m = (g * 1024.0) as u64;
-    Pick { name, gib: g, fit: fit(m, sp.vram_free.unwrap_or(0), sp.ram_avail, sp.virt_avail), tok_s: tokens_per_sec(m, active / g, sp) }
-}
-
-/// Up to three different models, each bigger than the one before: the biggest that runs comfortably (>=10 tok/s), the biggest that is usable
-/// (>=1 tok/s), and the biggest that fits at all (possibly very slow).
-fn recommend(sp: &Spec) -> Vec<(&'static str, Pick)> {
-    let mut all: Vec<Pick> = MODELS.iter().map(|(n, g, a)| judge(n, *g, *a, sp)).collect();
-    all.sort_by(|a, b| a.gib.partial_cmp(&b.gib).unwrap());
-    let mut out: Vec<(&'static str, Pick)> = Vec::new();
-    for (label, min_tok) in [("快適 / comfortable", 10.0), ("実用 / usable", 1.0), ("最大 / largest that fits", 0.0)] {
-        let best = all
-            .iter()
-            .rev()
-            .find(|p| !matches!(p.fit, Fit::TooBig { .. }) && p.tok_s >= min_tok && out.last().map_or(true, |(_, q)| p.gib > q.gib));
-        if let Some(p) = best {
-            out.push((label, p.clone()));
-        }
-    }
-    out
-}
-
-fn speed_word(t: f64) -> &'static str {
-    if t >= 10.0 { "速い / fast" } else if t >= 3.0 { "使える / usable" } else if t >= 0.5 { "遅い / slow" } else { "ほぼ動かない / barely moves" }
-}
-
-fn fit_label(f: Fit, add_hint: Option<u32>) -> String {
-    match f {
-        Fit::Vram => "◎ VRAMに載る(速い) / fits in VRAM (fast)".to_string(),
-        Fit::VramAndRam => "○ VRAM+実メモリーに載る / fits in VRAM + RAM".to_string(),
-        Fit::NeedsVirtual => "△ 仮想メモリーを使えば載る(遅い) / fits with the page file (slow)".to_string(),
-        Fit::TooBig { missing_mib } => match add_hint {
-            Some(add) => format!(
-                "× 今は載らない。仮想メモリーを +{} にすれば載る / does not fit now; add {} of page file",
-                gib(add as u64),
-                gib(add as u64)
-            ),
-            None => format!("× この PC の上限でも載らない(あと {}) / does not fit even at the maximum (short by {})", gib(missing_mib), gib(missing_mib)),
-        },
-    }
-}
-
-/// The text of the "will my LLM fit" report.
-fn fit_report(sp: &Spec, max_add: u32) -> String {
-    let v = sp.vram_free.unwrap_or(0);
-    let mut out = format!(
-        "空き実メモリー {} / 空き仮想メモリー {} / 空きVRAM {} / 共有GPUメモリー(推定) {} / CPU {}スレッド{}\n\
-         Free RAM / page file / VRAM / shared GPU memory (estimate) / CPU threads{}\n\n",
-        gib(sp.ram_avail),
-        gib(sp.virt_avail),
-        sp.vram_free.map(gib).unwrap_or_else(|| "不明(nvidia-smi なし)".into()),
-        gib(sp.shared_vram),
-        sp.cores,
-        format!(" / AVX2 {} / AVX-512 {}", if sp.avx2 { "あり" } else { "なし" }, if sp.avx512 { "あり" } else { "なし" }),
-        format!(" (AVX2 {}, AVX-512 {})", if sp.avx2 { "yes" } else { "no" }, if sp.avx512 { "yes" } else { "no" }),
-    );
-    out.push_str("おすすめ / Recommended\n");
-    let rec = recommend(sp);
-    if rec.is_empty() {
-        out.push_str("  この PC では最小のモデルも載りません / not even the smallest model fits\n");
-    }
-    for (label, p) in &rec {
-        out.push_str(&format!("  {label}: {} (約{} GiB, 約{:.1} トークン/秒, {})\n", p.name, p.gib, p.tok_s, speed_word(p.tok_s)));
-    }
-    out.push_str("\n全モデル / All models\n");
-    let mut all: Vec<Pick> = MODELS.iter().map(|(n, g, a)| judge(n, *g, *a, sp)).collect();
-    all.sort_by(|a, b| a.gib.partial_cmp(&b.gib).unwrap());
-    for p in &all {
-        let m = (p.gib * 1024.0) as u64;
-        let hint = recommended_add_mib(m, v, sp.ram_avail, sp.virt_avail, max_add);
-        out.push_str(&format!("  {} ({} GiB): {}\n", p.name, p.gib, fit_label(p.fit, hint)));
-    }
-    out.push_str(
-        "\n注意 / Notes: 共有GPUメモリーは実メモリーの一部で、容量は増えません。速度は帯域の仮定値からの概算です(実測ではありません)。MoEは使う部分だけ読むとして計算しています。\n\
-         Shared GPU memory is part of RAM and adds no capacity. Speeds are estimates from assumed bandwidths, not measurements.\n",
-    );
-    out
-}
+#[path = "../llmfit.rs"]
+mod llmfit;
+use llmfit::*;
 
 fn apply_args(add_mib: u32) -> String {
     format!("apply --add-mib {add_mib} --confirm")
@@ -556,6 +371,8 @@ mod win {
                     cores: std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1),
                     avx2: std::is_x86_feature_detected!("avx2"),
                     avx512: std::is_x86_feature_detected!("avx512f"),
+                    gpu_gbps: VRAM_GBPS,
+                    ram_gbps: None,
                 };
                 notify(hwnd, &fit_report(&sp, max_add));
             }
@@ -735,7 +552,7 @@ mod tests {
     }
 
     fn spec(ram: u64, virt: u64, vram: Option<u64>, cores: u32, avx2: bool) -> Spec {
-        Spec { ram_avail: ram * 1024, virt_avail: virt * 1024, vram_free: vram.map(|v| v * 1024), shared_vram: ram * 512, cores, avx2, avx512: false }
+        Spec { ram_avail: ram * 1024, virt_avail: virt * 1024, vram_free: vram.map(|v| v * 1024), shared_vram: ram * 512, cores, avx2, avx512: false, gpu_gbps: VRAM_GBPS, ram_gbps: None }
     }
 
     #[test]
