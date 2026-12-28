@@ -1,0 +1,4 @@
+# DIGEST — x3mem (2026-12-28)
+**日本語**: トレイ(Windows)は起動時に自動で常駐する(初回に1回だけ確認、`x3mem-tray.exe --autostart on|off|status`)。メニューの「インストール」は、古い版を止め、古いファイルを退避して新しい版に置き換える。RFold プラグイン(同梱・v0.1.0 のまま、v0.2.1 へ更新予定)は `x3mem-rfold status|install|install-latest|check-update|install-online`。SBM(分岐ソルバー)・層配置・GGUF 索引は容量・式の見積もりで、速度は未測定。ブランチ tray-memory-2026-12-28。Windows 実機の確認は利用者が実施中。
+**English**: The Windows tray starts with Windows (asks once; `x3mem-tray.exe --autostart on|off|status`). Menu "Install" stops an older install, moves its files aside and replaces it. The bundled RFold plugin (still v0.1.0; to be updated to v0.2.1) is `x3mem-rfold status|install|install-latest|check-update|install-online`. SBM / tier placement / GGUF index are capacity-formula estimates; speed unmeasured. Branch tray-memory-2026-12-28. Real-PC checks are being done by the user.
+**再開 / Resume**: 「F:\sandbox で再開して」→ `F:\sandbox\HANDOFF28.japan.md` の末尾。
