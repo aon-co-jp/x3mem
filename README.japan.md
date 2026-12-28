@@ -297,3 +297,6 @@ Apache-2.0
 - 速度はメモリー帯域で決まります。M4 Pro 273、M4 Max 410/546、M3 Ultra 819 GB/s(Apple の公称値)。macOS は SSD へ自動でスワップし(ページファイルの設定はありません)、多用するととても遅くなります。
 `x3mem-mac`(読み取り専用)は `hw.memsize`・`machdep.cpu.brand_string`・`iogpu.wired_limit_mb`・`vm_stat` を読み、Windows 版トレイと同じ判定とおすすめ3つを、統合メモリーを1回だけ数えて出し、おすすめの `sysctl` 行を表示します。何も変更しません。`--limit-mb N` で、上限を上げたときの結果を試せます。
 正直な限界: 判定ロジックは Linux で単体テスト済みですが、`x3mem-mac` を実際の Mac では動かしていません(ここには Mac も Apple 向けビルド環境もありません)。既定上限の値とチップ別の帯域は、推定値/公称ピークで、実際の速度はそれより低くなります。
+
+### `x3mem-mac --apply`(2026-12-28)
+`x3mem-mac --apply <MiB|recommended> --confirm` は `sudo sysctl iogpu.wired_limit_mb=N` を実行し、大きいモデルを GPU 用に固定できるようにします。`--apply 0 --confirm` で既定に戻ります。値は先に検査します(メモリーの半分以上、全体から予約分を引いた値以下)。`--confirm` なしでは、実行する内容を表示するだけです。再起動で戻ります。同じメモリーの中で GPU の取り分を増やすだけで、メモリーは増えません。スワップが増えれば遅くなります。検査は単体テスト済みですが、sysctl の実行は実際の Mac では未実行です。open-cpu は依存にしていません(x3mem には独自の CPU 検出があります)。

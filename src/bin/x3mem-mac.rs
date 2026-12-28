@@ -1,5 +1,7 @@
 //! x3mem-mac: will my LLM fit on this Apple Silicon Mac? (unified memory)
 //! Read-only: it only reads `sysctl` / `vm_stat` and PRINTS the sysctl line you could run. It never changes anything.
+//! `x3mem-mac --apply N --confirm` really runs `sudo sysctl iogpu.wired_limit_mb=N` (N = 0 reverts to the default);
+//! `--apply recommended --confirm` uses the recommended value. Without --confirm it only shows what it would do.
 //! `x3mem-mac [--limit-mb N]` pretends the GPU limit is N MiB, to see what a higher limit would allow.
 #[path = "../llmfit.rs"]
 mod llmfit;
@@ -43,6 +45,36 @@ fn main() {
         Some(g) => (g, true),
         None => (100.0, false),
     };
+    if let Some(i) = args.iter().position(|a| a == "--apply") {
+        let want = match args.get(i + 1).map(String::as_str) {
+            Some("recommended") => Ok(recommended_wired_limit_mib(total)),
+            Some(v) => v.parse::<u64>().map_err(|_| "--apply には MiB の数字か recommended を / give MiB or `recommended`".to_string()),
+            None => Err("--apply の値がありません / missing value".to_string()),
+        }
+        .and_then(|v| validate_wired_limit(total, v));
+        match want {
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+            Ok(v) => {
+                println!("設定する値 / Value: iogpu.wired_limit_mb={v} ({}; 現在 / now {cur})", if v == 0 { "既定に戻す / default".to_string() } else { gib(v) });
+                if !args.iter().any(|a| a == "--confirm") {
+                    println!("実行しません。--confirm を付けると sudo で設定します(再起動で戻ります)。 / Not run. Add --confirm to set it with sudo (resets on reboot).");
+                    return;
+                }
+                let st = Command::new("sudo").args(["sysctl", &format!("iogpu.wired_limit_mb={v}")]).status();
+                match st {
+                    Ok(s) if s.success() => println!("設定しました。読み戻し / Read back: {:?}。LLM アプリを再起動してください。 / Restart your LLM app.", sysctl("iogpu.wired_limit_mb")),
+                    _ => {
+                        eprintln!("失敗しました(sudo の許可が必要、または古い macOS は debug.iogpu.wired_limit)。 / Failed (needs sudo; older macOS uses debug.iogpu.wired_limit).");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+        }
+    }
     let free = free_mib(total);
     // macOS swap is dynamic on the SSD; assume up to the free disk is not knowable here, so count none.
     let sp = apple_spec(free, limit, 0, cores, gbps);

@@ -245,6 +245,19 @@ pub fn apple_spec(free_mib: u64, wired_limit_mib: u64, swap_free_mib: u64, cores
     }
 }
 
+/// Check a requested `iogpu.wired_limit_mb` value. 0 (back to the system default) is always allowed; otherwise it must
+/// be at least half of memory and no more than total minus the reserve, so macOS is never starved.
+pub fn validate_wired_limit(total_mib: u64, requested: u64) -> Result<u64, String> {
+    if requested == 0 {
+        return Ok(0);
+    }
+    let (lo, hi) = (total_mib / 2, recommended_wired_limit_mib(total_mib));
+    if requested < lo || requested > hi {
+        return Err(format!("{requested} MiB is outside {lo}..={hi} MiB for this Mac / この Mac では {lo}〜{hi} MiB の範囲にしてください"));
+    }
+    Ok(requested)
+}
+
 #[cfg(test)]
 mod apple_tests {
     use super::*;
@@ -259,6 +272,15 @@ mod apple_tests {
         assert_eq!(recommended_wired_limit_mib(512 * G), 472 * G);
         assert_eq!(default_wired_limit_mib(64 * G), 48 * G);
         assert_eq!(default_wired_limit_mib(128 * G), 96 * G);
+    }
+
+    #[test]
+    fn wired_limit_is_bounded() {
+        const G: u64 = 1024;
+        assert_eq!(validate_wired_limit(64 * G, 0), Ok(0));
+        assert_eq!(validate_wired_limit(64 * G, 56 * G - 1024 * 6 / 10), Ok(56 * G - 1024 * 6 / 10));
+        assert!(validate_wired_limit(64 * G, 64 * G).is_err());
+        assert!(validate_wired_limit(64 * G, 8 * G).is_err());
     }
 
     #[test]
