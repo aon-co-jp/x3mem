@@ -133,6 +133,7 @@ struct Spec {
     shared_vram: u64,
     cores: u32,
     avx2: bool,
+    avx512: bool,
 }
 
 /// Rough 4-bit model sizes in GiB (by parameter count; MoE models need all weights in memory).
@@ -234,8 +235,8 @@ fn fit_report(sp: &Spec, max_add: u32) -> String {
         sp.vram_free.map(gib).unwrap_or_else(|| "不明(nvidia-smi なし)".into()),
         gib(sp.shared_vram),
         sp.cores,
-        if sp.avx2 { " AVX2あり" } else { " AVX2なし" },
-        if sp.avx2 { " (AVX2)" } else { " (no AVX2)" },
+        format!(" / AVX2 {} / AVX-512 {}", if sp.avx2 { "あり" } else { "なし" }, if sp.avx512 { "あり" } else { "なし" }),
+        format!(" (AVX2 {}, AVX-512 {})", if sp.avx2 { "yes" } else { "no" }, if sp.avx512 { "yes" } else { "no" }),
     );
     out.push_str("おすすめ / Recommended\n");
     let rec = recommend(sp);
@@ -554,6 +555,7 @@ mod win {
                     shared_vram: pt / MIB / 2,
                     cores: std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1),
                     avx2: std::is_x86_feature_detected!("avx2"),
+                    avx512: std::is_x86_feature_detected!("avx512f"),
                 };
                 notify(hwnd, &fit_report(&sp, max_add));
             }
@@ -733,7 +735,7 @@ mod tests {
     }
 
     fn spec(ram: u64, virt: u64, vram: Option<u64>, cores: u32, avx2: bool) -> Spec {
-        Spec { ram_avail: ram * 1024, virt_avail: virt * 1024, vram_free: vram.map(|v| v * 1024), shared_vram: ram * 512, cores, avx2 }
+        Spec { ram_avail: ram * 1024, virt_avail: virt * 1024, vram_free: vram.map(|v| v * 1024), shared_vram: ram * 512, cores, avx2, avx512: false }
     }
 
     #[test]
