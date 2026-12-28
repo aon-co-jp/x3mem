@@ -270,18 +270,6 @@ mod tests {
         assert!(placement_value(&x, &value, 0.5) >= placement_value(&naive, &value, 0.5));
     }
 }
-    let mut v = 0.0;
-    for i in 0..x.len() {
-        if x[i] {
-            v += value[i];
-            if i + 1 < x.len() && x[i + 1] {
-                v += pair_bonus;
-            }
-        }
-    }
-    v
-}
-
 
 // ---------------------------------------------------------------------------------------------
 // Engram-style placement (DeepSeek, arXiv 2601.07372 "Conditional Memory via Scalable Lookup").
@@ -363,56 +351,3 @@ mod engram_tests {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn brute(p: &Qubo) -> f64 {
-        let mut best = f64::INFINITY;
-        for m in 0u32..(1 << p.n) {
-            let x: Vec<bool> = (0..p.n).map(|i| m >> i & 1 == 1).collect();
-            best = best.min(p.eval(&x));
-        }
-        best
-    }
-
-    #[test]
-    fn matches_brute_force_on_small_random_qubo() {
-        let mut r = Rng(12345);
-        let mut ok = 0;
-        for _ in 0..10 {
-            let n = 12;
-            let mut p = Qubo::new(n);
-            for i in 0..n {
-                for j in i..n {
-                    p.add(i, j, r.next() * 2.0 - 1.0);
-                }
-            }
-            let (_, f) = solve(&p, Params::default());
-            if (f - brute(&p)).abs() < 1e-9 {
-                ok += 1;
-            }
-        }
-        assert!(ok >= 9, "found optimum in {ok}/10");
-    }
-
-    #[test]
-    fn placement_respects_capacity_and_beats_naive_prefix() {
-        let size: Vec<f64> = (0..24).map(|i| 1.0 + (i % 5) as f64).collect();
-        let value: Vec<f64> = (0..24).map(|i| 1.0 + ((i * 7) % 11) as f64).collect();
-        let cap = 30.0;
-        let x = place_layers(&size, &value, cap, 0.5, Params::default());
-        let used: f64 = (0..24).filter(|&i| x[i]).map(|i| size[i]).sum();
-        assert!(used <= cap);
-        // naive: fill from the first layer until full
-        let mut naive = vec![false; 24];
-        let mut u = 0.0;
-        for i in 0..24 {
-            if u + size[i] <= cap {
-                naive[i] = true;
-                u += size[i];
-            }
-        }
-        assert!(placement_value(&x, &value, 0.5) >= placement_value(&naive, &value, 0.5));
-    }
-}
