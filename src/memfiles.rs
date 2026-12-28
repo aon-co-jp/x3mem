@@ -48,6 +48,21 @@ impl MemFile {
         // Windows: the hint can only be given when the file is opened (`open_with`); nothing to do here.
         let _ = a;
     }
+    /// Tell the OS the pages of `[start, start+len)` are no longer needed so it may drop them (Unix `madvise(DONTNEED)`;
+    /// a read-only file map just re-reads them later). Windows has no equivalent for a file map: a no-op there.
+    pub fn release(&self, start: usize, len: usize) -> bool {
+        #[cfg(unix)]
+        {
+            let end = (start + len).min(self.map.len());
+            if start < end {
+                // SAFETY: read-only file-backed map; discarded pages are re-read from the file.
+                return unsafe { self.map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, end - start).is_ok() };
+            }
+        }
+        let _ = (start, len);
+        false
+    }
+
     /// Ask the OS to start loading `[start, start+len)` now, before it is needed. Unix (Linux, macOS, BSD): `madvise(WILLNEED)`.
     /// Windows 8+: `PrefetchVirtualMemory`, which issues large concurrent reads. Returns whether the request was accepted
     /// (it is only a hint, so `false` is not an error).

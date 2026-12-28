@@ -2,3 +2,4 @@
 pub mod cpu;
 pub mod memfiles;
 pub mod power;
+pub mod spill;
