@@ -283,6 +283,59 @@ mod win {
         c.status().map(|s| s.success()).unwrap_or(false)
     }
 
+    /// True when the per-user Run entry exists.
+    fn autostart_on() -> bool {
+        std::process::Command::new("reg")
+            .creation_flags(NO_WINDOW)
+            .args(["query", RUN_KEY, "/v", "X3memTray"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Command line `x3mem-tray.exe --autostart on|off|status`: no window, no administrator. Returns true when handled.
+    fn autostart_cli() -> bool {
+        let a: Vec<String> = std::env::args().collect();
+        if a.get(1).map(String::as_str) != Some("--autostart") {
+            return false;
+        }
+        let me = std::env::current_exe().ok();
+        let ok = match (a.get(2).map(String::as_str), me) {
+            (Some("on"), Some(m)) => set_autostart(true, &m),
+            (Some("off"), _) => set_autostart(false, Path::new("x3mem-tray.exe")),
+            (Some("status"), _) => true,
+            _ => {
+                notify(null_mut(), "usage: x3mem-tray --autostart on|off|status");
+                return true;
+            }
+        };
+        notify(null_mut(), if !ok { "failed / 失敗しました" } else if autostart_on() { "autostart: ON / 自動起動: オン" } else { "autostart: OFF / 自動起動: オフ" });
+        true
+    }
+
+    /// Make sure the tray starts with Windows. From the installed folder it is silent and repairs a missing entry.
+    /// From anywhere else it asks once (a marker file remembers the answer) and registers this exe.
+    fn ensure_autostart(hwnd: HWND) {
+        let Ok(me) = std::env::current_exe() else { return };
+        if installed() {
+            if !autostart_on() {
+                set_autostart(true, &me);
+            }
+            return;
+        }
+        if autostart_on() {
+            return;
+        }
+        let Some(marker) = local_app_data().map(|l| Path::new(&l).join("x3mem-tray-asked")) else { return };
+        if marker.exists() {
+            return;
+        }
+        let _ = std::fs::write(&marker, b"asked");
+        if confirm(hwnd, "Windows の起動時に x3mem を自動で常駐させますか?(いつでもメニューの「インストール」や --autostart off で変えられます)\nStart x3mem automatically with Windows? (Change it later with Install or --autostart off.)") {
+            set_autostart(true, &me);
+        }
+    }
+
     /// Copy the tray and its sibling files into %LOCALAPPDATA%\Programs\x3mem and register autostart.
     fn install_here() -> Result<PathBuf, String> {
         let src = exe_dir().ok_or("no exe folder")?;
@@ -445,6 +498,9 @@ mod win {
     }
 
     pub fn run() {
+        if autostart_cli() {
+            return;
+        }
         // SAFETY: standard message-only window + tray icon setup; every pointer outlives its call.
         unsafe {
             let hinst = GetModuleHandleW(null());
@@ -459,6 +515,7 @@ mod win {
                 return;
             }
             Shell_NotifyIconW(NIM_ADD, &icon_data(hwnd));
+            ensure_autostart(hwnd);
             start_updater(); // check for a newer signed x3mem at every start (does nothing if the updater is absent)
             SetTimer(hwnd, TIMER_ID, 5000, None); // refresh the figures every 5 s
             let mut msg: MSG = std::mem::zeroed();
