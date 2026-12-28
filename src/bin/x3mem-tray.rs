@@ -6,6 +6,7 @@
 //! The tray never changes the page file itself. A choice runs the existing `x3mem apply --add-mib N --confirm`
 //! (or `revert --confirm`) through the normal Windows administrator prompt (UAC), after a confirmation box.
 //! A reboot is needed afterwards (same as `x3mem apply`). Not yet run on real Windows hardware.
+#![cfg_attr(windows, windows_subsystem = "windows")] // GUI app: no console window opens
 
 /// Largest additional size x3mem offers: 2 x physical RAM (total 3 x RAM), within x3mem's own 256..=1048576 MiB.
 fn max_add_mib(physical_mib: u64) -> u32 {
@@ -284,7 +285,7 @@ mod win {
         let Some(exe) = exe else { return };
         // SAFETY: "runas" shows the standard administrator prompt; strings are NUL-terminated UTF-16.
         unsafe {
-            ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe.to_string_lossy()).as_ptr(), wide(args).as_ptr(), null(), SW_SHOWNORMAL);
+            ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe.to_string_lossy()).as_ptr(), wide(args).as_ptr(), null(), SW_HIDE); // no console window
         }
     }
 
