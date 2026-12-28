@@ -285,3 +285,8 @@ Apache-2.0
 - Menu item "LLMが載るか調べる / Will my LLM fit?" shows, for 7B to 405B models (rough 4-bit sizes, plus 10 % working space), whether each fits in free VRAM, in VRAM + free RAM, only with the page file (slow), or not at all, and how much page file to add (within this PC's maximum).
 - Free VRAM is read with `nvidia-smi` when it is installed (first NVIDIA GPU); otherwise it is reported as unknown and counted as 0.
 - Honest limits: a rough guide, not a measurement. Quantisation, runtime and other running programs change the real numbers. A model that fits only with the page file loads but runs slowly. On Windows the VRAM overflow size is managed by the GPU driver and cannot be set by x3mem; VRAM swap (`x3mem vram`) is a Linux-only experiment. For layer placement between GPU and CPU use `x3mem-llm plan/tune`. Not run on real Windows hardware yet.
+
+#### Update: spec-based recommendation (2026-12-28)
+"Will my LLM fit?" now reads free RAM, free page file, free VRAM (`nvidia-smi`), the CPU thread count and AVX2, and recommends up to three models, each larger than the one before: comfortable (>= 10 tokens/s), usable (>= 1), and the largest that fits at all (maybe very slow). Every model is also listed with fit/needs-page-file/too-big and the page file to add.
+- "Virtual VRAM" = Windows shared GPU memory, estimated as half of RAM. It is part of RAM, so it adds no capacity; it is shown for information only.
+- Speed is an estimate from assumed bandwidths (VRAM 300 GB/s, CPU RAM 20-80 GB/s from thread count, halved without AVX2, page file 2 GB/s). MoE models are counted as reading only their active experts. Not measured; model sizes are rough 4-bit figures.

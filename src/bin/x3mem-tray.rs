@@ -121,9 +121,91 @@ fn recommended_add_mib(model_mib: u64, vram_free: u64, ram_avail: u64, virt_avai
     }
 }
 
-/// Typical 4-bit model sizes in GiB (rough, by parameter count).
-const MODEL_PRESETS: [(&str, f64); 7] =
-    [("7B", 4.5), ("13B", 8.0), ("32B", 20.0), ("70B", 40.0), ("120B", 70.0), ("235B", 130.0), ("405B", 230.0)];
+/// What this PC has, all sizes in MiB.
+#[derive(Debug, Clone, Copy)]
+struct Spec {
+    ram_avail: u64,
+    virt_avail: u64,
+    /// Free VRAM of the first NVIDIA GPU; None when it could not be read.
+    vram_free: Option<u64>,
+    /// Windows "shared GPU memory": the part of system RAM the GPU driver may borrow. It is carved out
+    /// of RAM, so it does not add capacity; it is only an estimate (half of RAM).
+    shared_vram: u64,
+    cores: u32,
+    avx2: bool,
+}
+
+/// Rough 4-bit model sizes in GiB (by parameter count; MoE models need all weights in memory).
+/// (name, size GiB, GiB read per token). Dense models read everything; MoE models read only the active experts.
+const MODELS: [(&str, f64, f64); 10] = [
+    ("Llama 3.2 3B", 2.0, 2.0),
+    ("Qwen2.5 7B", 4.7, 4.7),
+    ("Llama 3.1 8B", 4.9, 4.9),
+    ("gpt-oss 20B (MoE)", 13.0, 2.5),
+    ("Qwen2.5 32B", 20.0, 20.0),
+    ("Llama 3.3 70B", 43.0, 43.0),
+    ("gpt-oss 120B (MoE)", 65.0, 3.5),
+    ("Qwen3 235B-A22B (MoE)", 140.0, 13.0),
+    ("Llama 3.1 405B", 230.0, 230.0),
+    ("DeepSeek-R1 671B (MoE)", 400.0, 22.0),
+];
+
+/// Assumed memory bandwidths in GB/s. These are guesses, not measurements.
+const VRAM_GBPS: f64 = 300.0;
+const DISK_GBPS: f64 = 2.0;
+
+/// Assumed RAM bandwidth from the CPU: ~3 GB/s per physical-ish core, 20..80, halved without AVX2.
+fn cpu_gbps(cores: u32, avx2: bool) -> f64 {
+    let bw = (cores as f64 / 2.0 * 3.0).clamp(20.0, 80.0);
+    if avx2 { bw } else { bw / 2.0 }
+}
+
+/// Estimated tokens per second: each token reads the whole model once, from VRAM first, then RAM, then the page file.
+fn tokens_per_sec(model_mib: u64, active_ratio: f64, sp: &Spec) -> f64 {
+    let need = model_need_mib(model_mib) as f64;
+    let v = (sp.vram_free.unwrap_or(0) as f64).min(need);
+    let r = (sp.ram_avail as f64).min(need - v);
+    let d = (need - v - r).max(0.0);
+    let gb = |mib: f64| mib / 1024.0;
+    let t = gb(v) / VRAM_GBPS + gb(r) / cpu_gbps(sp.cores, sp.avx2) + gb(d) / DISK_GBPS;
+    let t = t * active_ratio;
+    if t <= 0.0 { 0.0 } else { 1.0 / t }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Pick {
+    name: &'static str,
+    gib: f64,
+    fit: Fit,
+    tok_s: f64,
+}
+
+fn judge(name: &'static str, g: f64, active: f64, sp: &Spec) -> Pick {
+    let m = (g * 1024.0) as u64;
+    Pick { name, gib: g, fit: fit(m, sp.vram_free.unwrap_or(0), sp.ram_avail, sp.virt_avail), tok_s: tokens_per_sec(m, active / g, sp) }
+}
+
+/// Up to three different models, each bigger than the one before: the biggest that runs comfortably (>=10 tok/s), the biggest that is usable
+/// (>=1 tok/s), and the biggest that fits at all (possibly very slow).
+fn recommend(sp: &Spec) -> Vec<(&'static str, Pick)> {
+    let mut all: Vec<Pick> = MODELS.iter().map(|(n, g, a)| judge(n, *g, *a, sp)).collect();
+    all.sort_by(|a, b| a.gib.partial_cmp(&b.gib).unwrap());
+    let mut out: Vec<(&'static str, Pick)> = Vec::new();
+    for (label, min_tok) in [("快適 / comfortable", 10.0), ("実用 / usable", 1.0), ("最大 / largest that fits", 0.0)] {
+        let best = all
+            .iter()
+            .rev()
+            .find(|p| !matches!(p.fit, Fit::TooBig { .. }) && p.tok_s >= min_tok && out.last().map_or(true, |(_, q)| p.gib > q.gib));
+        if let Some(p) = best {
+            out.push((label, p.clone()));
+        }
+    }
+    out
+}
+
+fn speed_word(t: f64) -> &'static str {
+    if t >= 10.0 { "速い / fast" } else if t >= 3.0 { "使える / usable" } else if t >= 0.5 { "遅い / slow" } else { "ほぼ動かない / barely moves" }
+}
 
 fn fit_label(f: Fit, add_hint: Option<u32>) -> String {
     match f {
@@ -141,22 +223,40 @@ fn fit_label(f: Fit, add_hint: Option<u32>) -> String {
     }
 }
 
-/// The text of the "will this model fit" report. All sizes in MiB.
-fn fit_report(vram_free: Option<u64>, ram_avail: u64, virt_avail: u64, max_add: u32) -> String {
-    let v = vram_free.unwrap_or(0);
+/// The text of the "will my LLM fit" report.
+fn fit_report(sp: &Spec, max_add: u32) -> String {
+    let v = sp.vram_free.unwrap_or(0);
     let mut out = format!(
-        "空き VRAM: {} / 空き実メモリー: {} / 空き仮想メモリー: {}\nFree VRAM / RAM / page file\n{}\n\n",
-        vram_free.map(gib).unwrap_or_else(|| "不明(nvidia-smi なし)".into()),
-        gib(ram_avail),
-        gib(virt_avail),
-        "モデルの大きさは 4bit 量子化の目安です / sizes are rough 4-bit figures"
+        "空き実メモリー {} / 空き仮想メモリー {} / 空きVRAM {} / 共有GPUメモリー(推定) {} / CPU {}スレッド{}\n\
+         Free RAM / page file / VRAM / shared GPU memory (estimate) / CPU threads{}\n\n",
+        gib(sp.ram_avail),
+        gib(sp.virt_avail),
+        sp.vram_free.map(gib).unwrap_or_else(|| "不明(nvidia-smi なし)".into()),
+        gib(sp.shared_vram),
+        sp.cores,
+        if sp.avx2 { " AVX2あり" } else { " AVX2なし" },
+        if sp.avx2 { " (AVX2)" } else { " (no AVX2)" },
     );
-    for (name, g) in MODEL_PRESETS {
-        let m = (g * 1024.0) as u64;
-        let f = fit(m, v, ram_avail, virt_avail);
-        let hint = recommended_add_mib(m, v, ram_avail, virt_avail, max_add);
-        out.push_str(&format!("{name} (約{g} GiB): {}\n", fit_label(f, hint)));
+    out.push_str("おすすめ / Recommended\n");
+    let rec = recommend(sp);
+    if rec.is_empty() {
+        out.push_str("  この PC では最小のモデルも載りません / not even the smallest model fits\n");
     }
+    for (label, p) in &rec {
+        out.push_str(&format!("  {label}: {} (約{} GiB, 約{:.1} トークン/秒, {})\n", p.name, p.gib, p.tok_s, speed_word(p.tok_s)));
+    }
+    out.push_str("\n全モデル / All models\n");
+    let mut all: Vec<Pick> = MODELS.iter().map(|(n, g, a)| judge(n, *g, *a, sp)).collect();
+    all.sort_by(|a, b| a.gib.partial_cmp(&b.gib).unwrap());
+    for p in &all {
+        let m = (p.gib * 1024.0) as u64;
+        let hint = recommended_add_mib(m, v, sp.ram_avail, sp.virt_avail, max_add);
+        out.push_str(&format!("  {} ({} GiB): {}\n", p.name, p.gib, fit_label(p.fit, hint)));
+    }
+    out.push_str(
+        "\n注意 / Notes: 共有GPUメモリーは実メモリーの一部で、容量は増えません。速度は帯域の仮定値からの概算です(実測ではありません)。MoEは使う部分だけ読むとして計算しています。\n\
+         Shared GPU memory is part of RAM and adds no capacity. Speeds are estimates from assumed bandwidths, not measurements.\n",
+    );
     out
 }
 
@@ -445,10 +545,17 @@ mod win {
             },
             ID_FIT => {
                 let (pt, pa, _vt, va) = memory();
-                let _ = pt;
                 const MIB: u64 = 1024 * 1024;
                 let max_add = max_add_mib(pt / MIB, edition_cap());
-                notify(hwnd, &fit_report(vram_free_mib(), pa / MIB, va / MIB, max_add));
+                let sp = Spec {
+                    ram_avail: pa / MIB,
+                    virt_avail: va / MIB,
+                    vram_free: vram_free_mib(),
+                    shared_vram: pt / MIB / 2,
+                    cores: std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1),
+                    avx2: std::is_x86_feature_detected!("avx2"),
+                };
+                notify(hwnd, &fit_report(&sp, max_add));
             }
             ID_UPDATE => {
                 if start_updater() {
@@ -625,13 +732,53 @@ mod tests {
         assert_eq!(recommended_add_mib(4608, 8 * G, 0, 0, 128 * 1024), None);
     }
 
+    fn spec(ram: u64, virt: u64, vram: Option<u64>, cores: u32, avx2: bool) -> Spec {
+        Spec { ram_avail: ram * 1024, virt_avail: virt * 1024, vram_free: vram.map(|v| v * 1024), shared_vram: ram * 512, cores, avx2 }
+    }
+
     #[test]
-    fn report_lists_every_preset() {
-        let r = fit_report(None, 16 * 1024, 0, 128 * 1024);
-        for (name, _) in MODEL_PRESETS {
+    fn recommends_up_to_three_distinct_models_biggest_first_by_tier() {
+        // 24 GiB VRAM, 32 GiB RAM, 100 GiB page file, 16 threads
+        let r = recommend(&spec(32, 100, Some(24), 16, true));
+        assert_eq!(r.len(), 3);
+        let names: Vec<_> = r.iter().map(|(_, p)| p.name).collect();
+        let mut d = names.clone();
+        d.sort();
+        d.dedup();
+        assert_eq!(d.len(), 3, "{names:?}");
+        // comfortable <= usable <= largest in size
+        assert!(r[0].1.gib <= r[1].1.gib && r[1].1.gib <= r[2].1.gib);
+        assert!(r[0].1.tok_s >= 10.0);
+        // nothing recommended is too big
+        assert!(r.iter().all(|(_, p)| !matches!(p.fit, Fit::TooBig { .. })));
+    }
+
+    #[test]
+    fn small_pc_gets_small_models_and_never_a_too_big_one() {
+        let r = recommend(&spec(6, 8, None, 4, true));
+        assert!(!r.is_empty());
+        assert!(r.iter().all(|(_, p)| p.gib <= 14.0), "{r:?}");
+    }
+
+    #[test]
+    fn page_file_makes_it_fit_but_slow() {
+        let sp = spec(16, 100, None, 16, true);
+        let p = judge("Llama 3.3 70B", 43.0, 43.0, &sp);
+        assert_eq!(p.fit, Fit::NeedsVirtual);
+        assert!(p.tok_s < 3.0);
+        // no AVX2 is slower than AVX2
+        let slow = tokens_per_sec(8 * 1024, 1.0, &spec(32, 0, None, 16, false));
+        let fast = tokens_per_sec(8 * 1024, 1.0, &spec(32, 0, None, 16, true));
+        assert!(slow < fast);
+    }
+
+    #[test]
+    fn report_shows_recommendations_and_every_model() {
+        let r = fit_report(&spec(16, 32, None, 8, true), 128 * 1024);
+        for (name, _, _) in MODELS {
             assert!(r.contains(name), "{name}");
         }
-        assert!(r.contains("不明"));
+        assert!(r.contains("おすすめ") && r.contains("不明"));
     }
 
     #[test]
