@@ -15,7 +15,7 @@ fn max_add_mib(physical_mib: u64) -> u32 {
 /// Menu presets in MiB that fit under the maximum, ascending, ending with the maximum itself.
 fn choices(physical_mib: u64) -> Vec<u32> {
     let max = max_add_mib(physical_mib);
-    let mut v: Vec<u32> = [4096u32, 8192, 16384, 32768, 65536].into_iter().filter(|&n| n < max).collect();
+    let mut v: Vec<u32> = [4096u32, 8192, 16384, 32768, 65536, 131072, 262144].into_iter().filter(|&n| n < max).collect();
     v.push(max);
     v
 }
@@ -234,6 +234,8 @@ mod tests {
     fn choices_end_with_max_and_stay_below_it() {
         let c = choices(32 * 1024);
         assert_eq!(c, vec![4096, 8192, 16384, 32768, 65536]);
+        let big = choices(256 * 1024); // max 524288: all presets fit below it
+        assert_eq!(big, vec![4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288]);
         let small = choices(4096); // max 8192
         assert_eq!(small, vec![4096, 8192]);
         assert!(c.windows(2).all(|w| w[0] < w[1]));
