@@ -278,5 +278,5 @@ Apache-2.0
 
 ### トレイ: 実メモリーと Windows のエディションで決まる最大値(2026-12-28)
 - 実メモリーが8GB未満は実メモリーの2倍まで。8GB以上は最大128GB、64GB以上は最大256GB、128GB以上はエディションが許す範囲(CPU・マザーボード・OSが対応していれば512GB以上)。
-- エディションの上限(レジストリから判定): Home 128GB、Pro・Enterprise・Education 2TB、Pro for Workstations 6TB。判定できないときは Home の上限。`x3mem apply` は6TB(6291456 MiB)まで受け付けます。
-- 実機では未確認です。エディションの上限は持ち主の指定の数字で、Microsoft の文書では再確認していません。
+- エディションの上限(レジストリから判定): Home 128GB、Pro・Education 2TB、Pro for Workstations・Enterprise 6TB。判定できないときは Home の上限。`x3mem apply` は6TB(6291456 MiB)まで受け付けます。
+- 実機では未確認です。エディションの数字は Microsoft が公表する実メモリーの上限で、ページファイルの上限として使うのは持ち主の設計です。

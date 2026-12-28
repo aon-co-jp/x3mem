@@ -8,16 +8,16 @@
 //! A reboot is needed afterwards (same as `x3mem apply`). Not yet run on real Windows hardware.
 #![cfg_attr(windows, windows_subsystem = "windows")] // GUI app: no console window opens
 
-/// What the Windows edition allows for the added page file, in MiB (Home 128 GiB, Pro/Enterprise 2 TiB,
-/// Pro for Workstations 6 TiB). `edition_id` is the registry value EditionID; unknown editions get the Home limit.
+/// What the Windows edition allows for the added page file, in MiB (Home 128 GiB, Pro/Education 2 TiB,
+/// Pro for Workstations and Enterprise 6 TiB). `edition_id` is the registry value EditionID; unknown editions get the Home limit.
 fn edition_cap_mib(edition_id: &str) -> u32 {
     const GIB: u32 = 1024;
     let e = edition_id.to_ascii_lowercase();
-    if e.contains("workstation") {
+    if e.contains("workstation") || e.starts_with("enterprise") {
         6144 * GIB
     } else if e.contains("core") {
         128 * GIB
-    } else if e.contains("professional") || e.contains("enterprise") || e.contains("education") {
+    } else if e.contains("professional") || e.contains("education") {
         2048 * GIB
     } else {
         128 * GIB
@@ -462,7 +462,8 @@ mod tests {
         assert_eq!(edition_cap_mib("Core"), HOME);
         assert_eq!(edition_cap_mib("CoreSingleLanguage"), HOME);
         assert_eq!(edition_cap_mib("Professional"), PRO);
-        assert_eq!(edition_cap_mib("Enterprise"), PRO);
+        assert_eq!(edition_cap_mib("Enterprise"), WS);
+        assert_eq!(edition_cap_mib("Education"), PRO);
         assert_eq!(edition_cap_mib("ProfessionalWorkstation"), WS);
         assert_eq!(edition_cap_mib(""), HOME); // unknown: the safe limit
         assert_eq!(parse_edition_id("    EditionID    REG_SZ    Professional\r\n"), "Professional");

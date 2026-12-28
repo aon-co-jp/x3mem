@@ -278,5 +278,5 @@ Apache-2.0
 
 ### Tray: page-file maximum by RAM and Windows edition (2026-12-28)
 - Installed RAM under 8 GiB: up to 2 x RAM. 8 GiB or more: up to 128 GiB. 64 GiB or more: up to 256 GiB. 128 GiB or more: up to what the edition allows (512 GiB and above, if CPU, board and OS support it).
-- Edition caps (read from the registry): Home 128 GiB, Pro/Enterprise/Education 2 TiB, Pro for Workstations 6 TiB; unknown editions get the Home limit. `x3mem apply` now accepts up to 6 TiB (6291456 MiB).
-- Not verified on hardware; the edition limits are the figures given by the owner, not re-checked against Microsoft documentation.
+- Edition caps (read from the registry): Home 128 GiB, Pro/Education 2 TiB, Pro for Workstations/Enterprise 6 TiB; unknown editions get the Home limit. `x3mem apply` now accepts up to 6 TiB (6291456 MiB).
+- Not verified on hardware; the edition limits are the figures given by the owner, these are the Microsoft physical-RAM limits per edition, used here as the page-file cap by the owner's design.
