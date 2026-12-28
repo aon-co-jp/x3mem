@@ -310,3 +310,68 @@ mod apple_tests {
         assert_eq!(high.fit, Fit::Vram);
     }
 }
+
+// ---- Which operating systems let the user enlarge virtual memory? ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Windows,
+    MacOs,
+    Linux,
+    Android,
+    Ios,
+}
+
+/// What a user (not an app developer) can do about virtual memory on each OS.
+pub struct VmAdvice {
+    /// Can the user enlarge the memory that a model can use by changing a setting?
+    pub settable: bool,
+    pub ja: &'static str,
+    pub en: &'static str,
+}
+
+pub fn vm_advice(p: Platform) -> VmAdvice {
+    match p {
+        Platform::Windows => VmAdvice {
+            settable: true,
+            ja: "ページファイルを増やせます(x3mem-tray / x3mem apply)。載るようになりますが、ディスクに載った分は遅いです。",
+            en: "The page file can be enlarged (x3mem-tray / x3mem apply). The model loads, but the part on disk is slow.",
+        },
+        Platform::MacOs => VmAdvice {
+            settable: true,
+            ja: "スワップは自動です。GPU が使える上限を iogpu.wired_limit_mb で上げられます(x3mem-mac --apply)。",
+            en: "Swap is automatic. The GPU's share can be raised with iogpu.wired_limit_mb (x3mem-mac --apply).",
+        },
+        Platform::Linux => VmAdvice {
+            settable: true,
+            ja: "swap ファイルや zram を足せます(x3mem の zram 機能、または fallocate+mkswap+swapon)。root が要ります。",
+            en: "Add a swap file or zram (x3mem's zram feature, or fallocate+mkswap+swapon). Needs root.",
+        },
+        Platform::Android => VmAdvice {
+            settable: false,
+            ja: "通常はユーザー設定で変えられません。一部の機種は「RAM 拡張」(メーカーの仮想メモリー)の設定があり、root があれば zram/swap を変えられますが、機種ごとに違い、x3mem では未対応です。",
+            en: "Not normally user-settable. Some phones have a vendor 'RAM expansion' setting, and with root zram/swap can be changed, but it differs per device and x3mem does not support it yet.",
+        },
+        Platform::Ios => VmAdvice {
+            settable: false,
+            ja: "iPhone/iPad にはスワップがなく、ユーザーが仮想メモリーを変える方法もありません。アプリごとのメモリー上限があり、開発者が「増加したメモリー上限」の権限を付けた場合だけ増えます。小さいモデルを選んでください。",
+            en: "iPhone/iPad have no swap and no user setting for virtual memory. Each app has a memory limit, raised only if its developer adds the increased-memory-limit entitlement. Pick a smaller model.",
+        },
+    }
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    #[test]
+    fn only_desktop_oses_are_settable() {
+        for p in [Platform::Windows, Platform::MacOs, Platform::Linux] {
+            assert!(vm_advice(p).settable);
+        }
+        for p in [Platform::Android, Platform::Ios] {
+            let a = vm_advice(p);
+            assert!(!a.settable && !a.ja.is_empty() && !a.en.is_empty());
+        }
+    }
+}

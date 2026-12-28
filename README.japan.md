@@ -300,3 +300,9 @@ Apache-2.0
 
 ### `x3mem-mac --apply`(2026-12-28)
 `x3mem-mac --apply <MiB|recommended> --confirm` は `sudo sysctl iogpu.wired_limit_mb=N` を実行し、大きいモデルを GPU 用に固定できるようにします。`--apply 0 --confirm` で既定に戻ります。値は先に検査します(メモリーの半分以上、全体から予約分を引いた値以下)。`--confirm` なしでは、実行する内容を表示するだけです。再起動で戻ります。同じメモリーの中で GPU の取り分を増やすだけで、メモリーは増えません。スワップが増えれば遅くなります。検査は単体テスト済みですが、sysctl の実行は実際の Mac では未実行です。open-cpu は依存にしていません(x3mem には独自の CPU 検出があります)。
+
+### 全 OS: 仮想メモリーでできること(2026-12-28)
+`x3mem-fit`(Linux、読み取り専用)は、/proc/meminfo と nvidia-smi から同じ判定を出し、その OS 向けの助言を表示します。`x3mem-fit --platform windows|macos|linux|android|ios` で助言だけも見られます。要点:
+- Windows: ページファイルを増やす(x3mem-tray / x3mem apply)。macOS: スワップは自動、GPU の取り分は `x3mem-mac --apply` で上げる。Linux: swap か zram を足す(root が必要)。
+- Android: 一般にはユーザー設定で変えられません(一部機種のメーカー独自「RAM 拡張」、root があれば zram/swap)。x3mem は未対応です。iPhone/iPad: スワップがなく、ユーザーが変える方法もありません。上限を上げるには開発者の「増加したメモリー上限」の権限が要るので、小さいモデルを選んでください。
+- 仮想メモリーを増やすと大きいモデルを読み込めますが、ディスクに載った分は遅く、GPU メモリーは増えません。ここでは Linux 上で `x3mem-fit` を実行して確認しました。Windows/macOS は実機未確認、スマホは助言のみです。open-cpu は依存にしていません。

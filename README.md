@@ -300,3 +300,9 @@ Honest limits: the logic is unit-tested on Linux, but `x3mem-mac` has NOT been r
 
 ### `x3mem-mac --apply` (2026-12-28)
 `x3mem-mac --apply <MiB|recommended> --confirm` runs `sudo sysctl iogpu.wired_limit_mb=N` so a larger model can be wired for the GPU; `--apply 0 --confirm` restores the default. The value is checked first (at least half of memory, at most total minus the reserve). Without `--confirm` it only prints what it would do. It resets on reboot. This raises the GPU's share of the same memory; it does not add memory, and heavy swapping is still slow. Validation is unit-tested; the sysctl call has not been run on a real Mac. open-cpu is not a dependency here (x3mem has its own CPU detection).
+
+### All platforms: what virtual memory can do (2026-12-28)
+`x3mem-fit` (Linux; read-only) prints the same fit report from /proc/meminfo and nvidia-smi, then the advice for the OS. `x3mem-fit --platform windows|macos|linux|android|ios` prints only the advice. Summary:
+- Windows: enlarge the page file (x3mem-tray / x3mem apply). macOS: swap is automatic; raise the GPU share with `x3mem-mac --apply`. Linux: add swap or zram (needs root).
+- Android: not user-settable in general (vendor "RAM expansion" on some phones; zram/swap with root only); not supported by x3mem. iPhone/iPad: no swap and no user setting; a bigger limit needs the developer's increased-memory-limit entitlement, so choose a smaller model.
+- Enlarging virtual memory lets a bigger model load but the part on disk is slow; it does not add GPU memory. Tested by running `x3mem-fit` on Linux here; Windows/macOS paths are not run on real machines, phones are advice only. open-cpu is not a dependency.
