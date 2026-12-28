@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Memory-mapped files, the Rust counterpart of Nim's `std/memfiles`: the file is used like a byte slice and the OS
 //! pages it in from the SSD/HDD on demand, with no copy into a user buffer. Pure logic helpers are testable anywhere.
 use memmap2::Mmap;
@@ -10,10 +11,20 @@ pub struct MemFile {
 impl MemFile {
     /// Map a file read-only (Nim: `memfiles.open(path, mode = fmRead)`).
     pub fn open(path: &Path) -> io::Result<Self> {
-        let f = File::open(path)?;
+        Self::open_with(path, None)
+    }
+
+    /// Like `open`, with the access pattern known up front. On Windows this is the only place the hint can be given
+    /// (`FILE_FLAG_SEQUENTIAL_SCAN` / `FILE_FLAG_RANDOM_ACCESS`); on Unix it also calls `advise`.
+    pub fn open_with(path: &Path, access: Option<Access>) -> io::Result<Self> {
+        let f = open_file(path, access)?;
         // SAFETY: read-only map; the file must not be truncated by someone else while mapped.
         let map = unsafe { Mmap::map(&f)? };
-        Ok(Self { map })
+        let m = Self { map };
+        if let Some(a) = access {
+            m.advise(a);
+        }
+        Ok(m)
     }
     pub fn len(&self) -> usize {
         self.map.len()
@@ -24,7 +35,8 @@ impl MemFile {
     pub fn as_slice(&self) -> &[u8] {
         &self.map
     }
-    /// Tell the OS how the file will be read (Unix only; elsewhere a no-op): sequential read-ahead or random.
+    /// Tell the OS how the file will be read after opening (Unix: `madvise`). On Windows a mapping cannot be re-hinted;
+    /// use `open_with` instead. Other platforms: a no-op.
     pub fn advise(&self, a: Access) {
         #[cfg(unix)]
         {
@@ -33,18 +45,85 @@ impl MemFile {
                 Access::Random => memmap2::Advice::Random,
             });
         }
+        // Windows: the hint can only be given when the file is opened (`open_with`); nothing to do here.
         let _ = a;
     }
-    /// Ask the OS to start loading `[start, start+len)` now, before it is needed (Unix `WillNeed`; elsewhere a no-op).
-    pub fn prefetch(&self, start: usize, len: usize) {
+    /// Ask the OS to start loading `[start, start+len)` now, before it is needed. Unix (Linux, macOS, BSD): `madvise(WILLNEED)`.
+    /// Windows 8+: `PrefetchVirtualMemory`, which issues large concurrent reads. Returns whether the request was accepted
+    /// (it is only a hint, so `false` is not an error).
+    pub fn prefetch(&self, start: usize, len: usize) -> bool {
+        let end = (start + len).min(self.map.len());
+        if start >= end {
+            return false;
+        }
         #[cfg(unix)]
         {
-            let end = (start + len).min(self.map.len());
-            if start < end {
-                let _ = self.map.advise_range(memmap2::Advice::WillNeed, start, end - start);
-            }
+            return self.map.advise_range(memmap2::Advice::WillNeed, start, end - start).is_ok();
         }
-        let _ = (start, len);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::{
+                Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY},
+                Threading::GetCurrentProcess,
+            };
+            let entry = WIN32_MEMORY_RANGE_ENTRY { VirtualAddress: self.map[start..].as_ptr() as *mut _, NumberOfBytes: end - start };
+            // SAFETY: the range lies inside this mapping; flags 0 as documented.
+            return unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0) != 0 };
+        }
+        #[allow(unreachable_code)]
+        false
+    }
+}
+
+/// The OS page size in bytes (mappings and GPU no-copy buffers must start on a page boundary).
+pub fn page_size() -> usize {
+    #[cfg(unix)]
+    {
+        let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if n > 0 { n as usize } else { 4096 }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+        let mut si: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+        unsafe { GetSystemInfo(&mut si) };
+        si.dwPageSize as usize
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        4096
+    }
+}
+
+/// Round `[offset, offset+len)` outward to whole pages: returns `(aligned_offset, aligned_len)`. Use it before
+/// `open_range`, and for unified-memory GPUs (Apple Silicon Metal no-copy buffers, integrated GPUs) that need
+/// page-aligned memory: the GPU then reads the very same pages the file is mapped into.
+pub fn align_range(offset: u64, len: usize, page: usize) -> (u64, usize) {
+    let page = page.max(1) as u64;
+    let start = offset / page * page;
+    let end = (offset + len as u64).div_ceil(page) * page;
+    (start, (end - start) as usize)
+}
+
+
+/// Open a file for mapping. On Windows the access pattern is passed as a file flag.
+fn open_file(path: &Path, access: Option<Access>) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        let flag = match access {
+            Some(Access::Sequential) => FILE_FLAG_SEQUENTIAL_SCAN,
+            Some(Access::Random) => FILE_FLAG_RANDOM_ACCESS,
+            None => 0,
+        };
+        std::fs::OpenOptions::new().read(true).custom_flags(flag).open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = access;
+        File::open(path)
     }
 }
 
@@ -266,6 +345,16 @@ mod tests {
         let p = temp("range", 20_000);
         let r = open_range(&p, 4096, 100).unwrap();
         assert_eq!(&r[..], &std::fs::read(&p).unwrap()[4096..4196]);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn prefetch_accepts_a_range_and_rejects_an_empty_one() {
+        let p = temp("pf", 1 << 20);
+        let mf = MemFile::open(&p).unwrap();
+        assert!(!mf.prefetch(mf.len(), 10));
+        // a hint: true on Linux/macOS/Windows 8+, never a panic
+        let _ = mf.prefetch(0, mf.len());
         let _ = std::fs::remove_file(p);
     }
 

@@ -317,3 +317,10 @@ Apache-2.0
 Nim の `std/memfiles`(Web 検索で見つけたもの)に当たる Rust 版です。ファイルをバイト列のように割り当て、OS が SSD/HDD から必要な分だけ、バッファへのコピーなしで読み込みます。`MemFile::open`、`advise(Sequential|Random)`、`prefetch(start, len)`(Unix のみ。Windows では何もしません)。`x3mem-diskbench FILE` は、通常の読み込み・mmap の順番読み・mmap の 4 KiB ランダム読みの速さを測ります。
 正直な限界: mmap はディスクそのものを速くはしません。コピーをなくし、OS の先読みを使えるだけで、キャッシュにないページへのランダムアクセスは SSD/HDD を待ちます。ここで実行した試験は Linux の VM 上の 512 MiB のファイルだけで、出た数字(GB/s)は OS のキャッシュの速さで、ディスクの速さではありません。コードが動くことの確認にしかなりません。数字を使う前に、空きメモリーより大きいファイルで、あなたの PC で測ってください。
 移植の範囲(2026-12-28): 読み取り専用の `MemFile` のほかに、`MemFileMut` が Nim の読み書き open・`newFileSize`(作成/切り詰め)・`flush`・`resize` を、`lines()` が `memSlices`/`lines`(`\n` で分割、末尾の `\r` を除く)を、`open_range` がオフセット・サイズ指定の割り当てを移植しています。未移植: 生のハンドルに対する `mapMem`/`unmapMem` と、上記以外の open のフラグ。Linux でのみ試験済み(7件)です。
+
+### すべての OS での memfiles と、ユニファイドメモリー(2026-12-28)
+- Linux・macOS・FreeBSD などの Unix: `MemFile::advise(Sequential|Random)` と `prefetch` は `madvise`(`SEQUENTIAL`/`RANDOM`/`WILLNEED`)を使います。
+- Windows 8 以降: `prefetch` は `PrefetchVirtualMemory`(大きな読み出しを同時に発行)を使います。メモリー管理が無視したり一部だけ実行したりすることもある、強いヒントです。Windows には割り当て単位の順番/ランダムの指定がないので、`advise` は何もしません。
+- 未対応: Android と iOS は、ビルドも実行もしていません(mmap と `madvise` は存在しますが、試験していません)。スマホではアプリごとのメモリー上限が、割り当てたページにも効きます。
+- Apple のユニファイドメモリー: CPU と GPU が同じメモリーを使うので、割り当てたモデルのファイルは、コピーなしで CPU から届きます。mmap の領域を Metal のバッファ(`newBufferWithBytesNoCopy`、共有モード)として包むと、Metal がすべてのページを実体化するため、GPU で使うと要求時読み込みのままにならず、固定(wired)メモリーが割り当てた大きさの分だけ増える、という報告があります。モデルがその分だけ GPU の上限を使う前提にしてください。ここでは試していません。
+- 試験: Linux の単体テストだけです。Windows 向けはビルドが通りました。Windows・macOS・スマホ・クラスターでは何も実行していません。
