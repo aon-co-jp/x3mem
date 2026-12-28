@@ -11,10 +11,27 @@ fn main() {
             println!("{}\n({})", p::message(&p::status(&dir, p::PLUGIN_VERSION)), dir.display());
             return;
         }
+        "check-update" => {
+            match p::check_online() {
+                Ok(v) => println!("Latest online: v{v} / オンライン最新: v{v}"),
+                Err(e) => eprintln!("{e}"),
+            }
+            return;
+        }
+        "install-online" => {
+            match p::install_online(&dir) {
+                Ok(o) => println!("{}", o.message),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1)
+                }
+            }
+            return;
+        }
         "install" => p::Choice::IfMissing,
         "install-latest" => p::Choice::InstallLatest,
         _ => {
-            println!("x3mem-rfold [status|install|install-latest]");
+            println!("x3mem-rfold [status|install|install-latest|check-update|install-online]");
             return;
         }
     };
