@@ -306,3 +306,6 @@ Apache-2.0
 - Windows: ページファイルを増やす(x3mem-tray / x3mem apply)。macOS: スワップは自動、GPU の取り分は `x3mem-mac --apply` で上げる。Linux: swap か zram を足す(root が必要)。
 - Android: 一般にはユーザー設定で変えられません(一部機種のメーカー独自「RAM 拡張」、root があれば zram/swap)。x3mem は未対応です。iPhone/iPad: スワップがなく、ユーザーが変える方法もありません。上限を上げるには開発者の「増加したメモリー上限」の権限が要るので、小さいモデルを選んでください。
 - 仮想メモリーを増やすと大きいモデルを読み込めますが、ディスクに載った分は遅く、GPU メモリーは増えません。ここでは Linux 上で `x3mem-fit` を実行して確認しました。Windows/macOS は実機未確認、スマホは助言のみです。open-cpu は依存にしていません。
+
+## どの機器で仮想メモリーを変えられるか: `x3mem-guide`(2026-12-28)
+`x3mem-guide <windows|linux|mac|android|ios|ipad>` で、できること・できないことを表示します。要約: Windows(ページファイル)・Linux(zram/スワップ)・Mac(GPU の固定上限)は、ツールで変えられます。Android は標準では zRAM のみで、機種により設定画面から増やせます(Samsung の RAM Plus、Xiaomi のメモリー拡張)。それ以外は root が必要で、重みは圧縮が効きにくいです。iPhone/iPad はディスクへのスワップがなく、ユーザーが変えられる設定もありません。アプリ開発者側の権限だけがアプリごとの上限を上げ、効果は機種で違います。x3mem では Android/iOS は変更できません。大きいモデルが動くことを保証するものではなく、メモリーがストレージにあふれると遅くなります。

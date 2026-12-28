@@ -375,3 +375,74 @@ mod platform_tests {
         }
     }
 }
+
+// ---- Where can the virtual memory be changed? ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Windows,
+    Linux,
+    MacOs,
+    Android,
+    Ios,
+    IpadOs,
+}
+
+/// How far a user can go in making a bigger model run by changing memory settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// A tool can set it (admin/sudo needed).
+    Tool,
+    /// Only with root, or only through the maker's own setting.
+    RootOrVendor,
+    /// No user setting; only an app entitlement (developer side) raises the per-app limit.
+    AppEntitlementOnly,
+}
+
+pub fn parse_platform(s: &str) -> Option<Platform> {
+    Some(match s.to_ascii_lowercase().as_str() {
+        "windows" | "win" => Platform::Windows,
+        "linux" => Platform::Linux,
+        "mac" | "macos" => Platform::MacOs,
+        "android" => Platform::Android,
+        "ios" | "iphone" => Platform::Ios,
+        "ipados" | "ipad" => Platform::IpadOs,
+        _ => return None,
+    })
+}
+
+pub fn change_level(p: Platform) -> Change {
+    match p {
+        Platform::Windows | Platform::Linux | Platform::MacOs => Change::Tool,
+        Platform::Android => Change::RootOrVendor,
+        Platform::Ios | Platform::IpadOs => Change::AppEntitlementOnly,
+    }
+}
+
+/// Plain-words guide (Japanese / English), based on web research of Dec 2026. Not a promise that a model will run.
+pub fn platform_guide(p: Platform) -> &'static str {
+    match p {
+        Platform::Windows => "Windows: ページファイル(仮想メモリー)を x3mem-tray / x3mem で足せます。載れば動きますが、ディスクを使うので遅くなります。GPU があふれた分は共有GPUメモリー(実メモリーの一部)で、設定はできません。\nWindows: add a page file with x3mem-tray / x3mem. It loads but runs slowly from disk. GPU overflow uses shared GPU memory (part of RAM) and cannot be set.",
+        Platform::Linux => "Linux: zram(圧縮メモリー)とスワップを x3mem で設定できます(root が必要)。VRAM スワップは実験で、実 GPU では未検証です。\nLinux: x3mem sets zram and swap (root needed). VRAM swap is experimental and unverified on a real GPU.",
+        Platform::MacOs => "Mac: CPU と GPU は同じメモリー。GPU が使える上限を sysctl iogpu.wired_limit_mb で上げられます(x3mem-mac --apply)。メモリーは増えません。\nMac: one shared pool. Raise the GPU limit with sysctl iogpu.wired_limit_mb (x3mem-mac --apply); it adds no memory.",
+        Platform::Android => "Android: 標準では zRAM(圧縮)のみ。ディスクへのスワップは標準にありません。Samsung の RAM Plus や Xiaomi のメモリー拡張のようにメーカーの設定で増やせる機種はあります。それ以外は root が必要で、zRAM は重みの圧縮がほぼ効かず効果が薄いという報告もあります。x3mem では変更できません。\nAndroid: stock has zRAM only, no disk swap. Some makers (Samsung RAM Plus, Xiaomi memory extension) let you extend it in Settings; otherwise root is needed, and model weights compress poorly in zRAM. x3mem cannot change it.",
+        Platform::Ios | Platform::IpadOs => "iPhone/iPad: ディスクへのスワップがなく、アプリごとのメモリー上限を超えると強制終了されます。ユーザーが変えられる設定はありません。アプリ側(開発者)が increased-memory-limit の権限を使う方法だけで、機種により効果が違い、iPhone では約6GBで頭打ちの報告もあります。x3mem では変更できません。\niPhone/iPad: no disk swap; apps are killed above a per-app limit. No user setting; only the developer-side increased-memory-limit entitlement, which varies by model (iPhone reported capped near 6 GB). x3mem cannot change it.",
+    }
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    #[test]
+    fn who_can_change_what() {
+        assert_eq!(change_level(Platform::Windows), Change::Tool);
+        assert_eq!(change_level(Platform::MacOs), Change::Tool);
+        assert_eq!(change_level(Platform::Android), Change::RootOrVendor);
+        assert_eq!(change_level(parse_platform("iPad").unwrap()), Change::AppEntitlementOnly);
+        assert_eq!(parse_platform("beos"), None);
+        for p in [Platform::Windows, Platform::Linux, Platform::MacOs, Platform::Android, Platform::Ios, Platform::IpadOs] {
+            assert!(platform_guide(p).contains('\n'));
+        }
+    }
+}
