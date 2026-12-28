@@ -313,15 +313,6 @@ mod apple_tests {
 
 // ---- Which operating systems let the user enlarge virtual memory? ----
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Platform {
-    Windows,
-    MacOs,
-    Linux,
-    Android,
-    Ios,
-}
-
 /// What a user (not an app developer) can do about virtual memory on each OS.
 pub struct VmAdvice {
     /// Can the user enlarge the memory that a model can use by changing a setting?
@@ -342,6 +333,16 @@ pub fn vm_advice(p: Platform) -> VmAdvice {
             ja: "スワップは自動です。GPU が使える上限を iogpu.wired_limit_mb で上げられます(x3mem-mac --apply)。",
             en: "Swap is automatic. The GPU's share can be raised with iogpu.wired_limit_mb (x3mem-mac --apply).",
         },
+        Platform::OtherUnix => VmAdvice {
+            settable: true,
+            ja: "swapon / swapctl でスワップを足せます(root)。GPU は使えないことが多いです。",
+            en: "Add swap with swapon / swapctl (root). The GPU is often unusable.",
+        },
+        Platform::Hpc => VmAdvice {
+            settable: false,
+            ja: "共有ノードのスワップは変えられません。スケジューラーで大きいメモリー/GPU のノードを要求してください。",
+            en: "Swap on shared nodes cannot be changed. Request a bigger memory/GPU node from the scheduler.",
+        },
         Platform::Linux => VmAdvice {
             settable: true,
             ja: "swap ファイルや zram を足せます(x3mem の zram 機能、または fallocate+mkswap+swapon)。root が要ります。",
@@ -352,7 +353,7 @@ pub fn vm_advice(p: Platform) -> VmAdvice {
             ja: "通常はユーザー設定で変えられません。一部の機種は「RAM 拡張」(メーカーの仮想メモリー)の設定があり、root があれば zram/swap を変えられますが、機種ごとに違い、x3mem では未対応です。",
             en: "Not normally user-settable. Some phones have a vendor 'RAM expansion' setting, and with root zram/swap can be changed, but it differs per device and x3mem does not support it yet.",
         },
-        Platform::Ios => VmAdvice {
+        Platform::Ios | Platform::IpadOs => VmAdvice {
             settable: false,
             ja: "iPhone/iPad にはスワップがなく、ユーザーが仮想メモリーを変える方法もありません。アプリごとのメモリー上限があり、開発者が「増加したメモリー上限」の権限を付けた場合だけ増えます。小さいモデルを選んでください。",
             en: "iPhone/iPad have no swap and no user setting for virtual memory. Each app has a memory limit, raised only if its developer adds the increased-memory-limit entitlement. Pick a smaller model.",
@@ -386,6 +387,10 @@ pub enum Platform {
     Android,
     Ios,
     IpadOs,
+    /// FreeBSD, OpenBSD, Solaris and other Unix.
+    OtherUnix,
+    /// Shared supercomputer / cluster nodes (scheduler-managed).
+    Hpc,
 }
 
 /// How far a user can go in making a bigger model run by changing memory settings.
@@ -407,13 +412,16 @@ pub fn parse_platform(s: &str) -> Option<Platform> {
         "android" => Platform::Android,
         "ios" | "iphone" => Platform::Ios,
         "ipados" | "ipad" => Platform::IpadOs,
+        "unix" | "freebsd" | "bsd" => Platform::OtherUnix,
+        "hpc" | "cluster" | "supercomputer" => Platform::Hpc,
         _ => return None,
     })
 }
 
 pub fn change_level(p: Platform) -> Change {
     match p {
-        Platform::Windows | Platform::Linux | Platform::MacOs => Change::Tool,
+        Platform::Windows | Platform::Linux | Platform::MacOs | Platform::OtherUnix => Change::Tool,
+        Platform::Hpc => Change::RootOrVendor,
         Platform::Android => Change::RootOrVendor,
         Platform::Ios | Platform::IpadOs => Change::AppEntitlementOnly,
     }
@@ -426,12 +434,14 @@ pub fn platform_guide(p: Platform) -> &'static str {
         Platform::Linux => "Linux: zram(圧縮メモリー)とスワップを x3mem で設定できます(root が必要)。VRAM スワップは実験で、実 GPU では未検証です。\nLinux: x3mem sets zram and swap (root needed). VRAM swap is experimental and unverified on a real GPU.",
         Platform::MacOs => "Mac: CPU と GPU は同じメモリー。GPU が使える上限を sysctl iogpu.wired_limit_mb で上げられます(x3mem-mac --apply)。メモリーは増えません。\nMac: one shared pool. Raise the GPU limit with sysctl iogpu.wired_limit_mb (x3mem-mac --apply); it adds no memory.",
         Platform::Android => "Android: 標準では zRAM(圧縮)のみ。ディスクへのスワップは標準にありません。Samsung の RAM Plus や Xiaomi のメモリー拡張のようにメーカーの設定で増やせる機種はあります。それ以外は root が必要で、zRAM は重みの圧縮がほぼ効かず効果が薄いという報告もあります。x3mem では変更できません。\nAndroid: stock has zRAM only, no disk swap. Some makers (Samsung RAM Plus, Xiaomi memory extension) let you extend it in Settings; otherwise root is needed, and model weights compress poorly in zRAM. x3mem cannot change it.",
+        Platform::OtherUnix => "FreeBSD/OpenBSD などの Unix: スワップ領域を swapon / swapctl で足せます(root が必要)。GPU は使えないことが多く、CPU 実行になります。x3mem では変更できません。\nFreeBSD/OpenBSD and other Unix: add swap with swapon / swapctl (root needed). The GPU is often unusable, so expect CPU runs. x3mem cannot change it.",
+        Platform::Hpc => "スパコン/共有クラスター: 共有ノードのスワップは利用者には変えられません。スケジューラーで必要なメモリーと GPU のノードを要求し(例 Slurm の --mem、--gres=gpu)、モデルは mmap で読み込みます。x3mem では変更できません。\nSupercomputer / shared cluster: users cannot change swap on shared nodes. Request a node with enough memory and GPUs from the scheduler (e.g. Slurm --mem, --gres=gpu) and mmap the model. x3mem cannot change it.",
         Platform::Ios | Platform::IpadOs => "iPhone/iPad: ディスクへのスワップがなく、アプリごとのメモリー上限を超えると強制終了されます。ユーザーが変えられる設定はありません。アプリ側(開発者)が increased-memory-limit の権限を使う方法だけで、機種により効果が違い、iPhone では約6GBで頭打ちの報告もあります。x3mem では変更できません。\niPhone/iPad: no disk swap; apps are killed above a per-app limit. No user setting; only the developer-side increased-memory-limit entitlement, which varies by model (iPhone reported capped near 6 GB). x3mem cannot change it.",
     }
 }
 
 #[cfg(test)]
-mod platform_tests {
+mod platform_guide_tests {
     use super::*;
 
     #[test]

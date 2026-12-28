@@ -309,3 +309,6 @@ Apache-2.0
 
 ## どの機器で仮想メモリーを変えられるか: `x3mem-guide`(2026-12-28)
 `x3mem-guide <windows|linux|mac|android|ios|ipad>` で、できること・できないことを表示します。要約: Windows(ページファイル)・Linux(zram/スワップ)・Mac(GPU の固定上限)は、ツールで変えられます。Android は標準では zRAM のみで、機種により設定画面から増やせます(Samsung の RAM Plus、Xiaomi のメモリー拡張)。それ以外は root が必要で、重みは圧縮が効きにくいです。iPhone/iPad はディスクへのスワップがなく、ユーザーが変えられる設定もありません。アプリ開発者側の権限だけがアプリごとの上限を上げ、効果は機種で違います。x3mem では Android/iOS は変更できません。大きいモデルが動くことを保証するものではなく、メモリーがストレージにあふれると遅くなります。
+
+### すべての環境で何が変えられるか(2026-12-28)
+`x3mem-guide` / `x3mem-fit --platform <windows|linux|macos|unix|hpc|android|ios>` が、環境ごとに「モデルが使えるメモリーを増やせるか」を説明します。Windows(ページファイル)、Linux(zram/スワップ、root)、macOS(`x3mem-mac --apply` で GPU の上限)、そのほかの Unix(swapon、root)は変えられます。共有のスパコン(スケジューラーで大きいノードを要求)、Android(メーカーの「RAM 拡張」か root のみ)、iPhone/iPad(スワップなし。開発者側の権限のみ)は、x3mem では変えられません。仮想メモリーを増やすと大きいモデルを読み込める可能性が出ますが、ディスクに載った分は遅く、動く保証ではありません。ここで実行したのは Linux 用ツールと Windows 用トレイだけで、スマホ・Mac・クラスターでは動かしていません。open-cpu は依存にしていません。

@@ -1,6 +1,6 @@
 //! x3mem-fit: will my LLM fit? Reads this machine (Linux: /proc/meminfo, nvidia-smi), prints the report and
 //! what each OS allows for virtual memory. Read-only; it changes nothing. `--platform windows|macos|linux|android|ios`
-//! prints only the advice for that OS (phones cannot run this tool).
+//! prints only the advice for that OS (unix and hpc also work in x3mem-guide) (phones cannot run this tool).
 #[path = "../llmfit.rs"]
 mod llmfit;
 use llmfit::*;
@@ -25,6 +25,8 @@ fn main() {
             Some("linux") => Platform::Linux,
             Some("android") => Platform::Android,
             Some("ios") => Platform::Ios,
+            Some("unix") => Platform::OtherUnix,
+            Some("hpc") => Platform::Hpc,
             _ => {
                 eprintln!("--platform windows|macos|linux|android|ios");
                 std::process::exit(2);
