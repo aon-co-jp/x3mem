@@ -341,6 +341,24 @@ mod win {
         let src = exe_dir().ok_or("no exe folder")?;
         let dst = programs_dir(&local_app_data().ok_or("no LOCALAPPDATA")?);
         std::fs::create_dir_all(&dst).map_err(|e| e.to_string())?;
+        // Replace an older install automatically: stop other running trays (not this one), then move the old
+        // files aside (a running exe can be renamed but not overwritten) and delete them after the copy.
+        let me = std::process::id().to_string();
+        let _ = std::process::Command::new("taskkill")
+            .creation_flags(NO_WINDOW)
+            .args(["/F", "/IM", "x3mem-tray.exe", "/FI", &format!("PID ne {me}")])
+            .status();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        for f in INSTALL_FILES.iter().chain(LEFTOVER_FILES.iter()) {
+            let old = dst.join(f);
+            if old.exists() {
+                let aside = dst.join(format!("{f}.old"));
+                let _ = std::fs::remove_file(&aside);
+                if std::fs::rename(&old, &aside).is_err() {
+                    let _ = std::fs::remove_file(&old);
+                }
+            }
+        }
         for f in INSTALL_FILES {
             let from = src.join(f);
             if !from.exists() {
@@ -356,6 +374,9 @@ mod win {
         }
         if !set_autostart(true, &tray) {
             return Err("could not register start-with-Windows".into());
+        }
+        for f in INSTALL_FILES.iter().chain(LEFTOVER_FILES.iter()) {
+            let _ = std::fs::remove_file(dst.join(format!("{f}.old")));
         }
         Ok(dst)
     }
@@ -437,7 +458,7 @@ mod win {
                 }
             }
             ID_INSTALL => {
-                if confirm(hwnd, "x3mem を %LOCALAPPDATA%\\Programs\\x3mem に入れ、Windows の起動時に自動で始めます。続けますか?\nInstall x3mem into %LOCALAPPDATA%\\Programs\\x3mem and start it with Windows?") {
+                if confirm(hwnd, "x3mem を %LOCALAPPDATA%\\Programs\\x3mem に入れ、Windows の起動時に自動で始めます。古い版が入っていれば自動で置き換えます。続けますか?\nInstall x3mem into %LOCALAPPDATA%\\Programs\\x3mem and start it with Windows? An older installed version is replaced automatically.") {
                     match install_here() {
                         Ok(dir) => {
                             let _ = std::process::Command::new(dir.join("x3mem-tray.exe")).spawn();
