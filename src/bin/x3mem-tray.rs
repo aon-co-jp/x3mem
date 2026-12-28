@@ -37,9 +37,52 @@ fn apply_args(add_mib: u32) -> String {
     format!("apply --add-mib {add_mib} --confirm")
 }
 
+/// Files the tray installs next to each other (the signed updater and its public key come from the same folder).
+const INSTALL_FILES: [&str; 4] = ["x3mem-tray.exe", "x3mem.exe", "x3mem-update.exe", "x3mem.pub"];
+/// Files the updater leaves behind; removed on uninstall.
+const LEFTOVER_FILES: [&str; 3] = ["x3mem.previous", "x3mem.pending", "x3mem.update.lock"];
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// Install folder, the same place as x3mem's own installer.exe: %LOCALAPPDATA%\Programs\x3mem.
+fn programs_dir(local_app_data: &str) -> std::path::PathBuf {
+    std::path::Path::new(local_app_data).join("Programs").join("x3mem")
+}
+
+/// True when `exe_dir` is the install folder (case-insensitive, ignores a trailing separator).
+fn is_install_dir(exe_dir: &str, local_app_data: &str) -> bool {
+    let norm = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    norm(exe_dir) == norm(&programs_dir(local_app_data).to_string_lossy())
+}
+
+/// A path is only put into a command line when it holds no character that cmd.exe treats specially.
+fn safe_for_cmd(p: &str) -> bool {
+    !p.is_empty() && !p.contains(['"', '&', '%', '^', '|', '<', '>', '\n', '\r'])
+}
+
+/// The quoted value for the Run key, or None when the path is not safe to quote.
+fn run_value(exe: &str) -> Option<String> {
+    safe_for_cmd(exe).then(|| format!("\"{exe}\""))
+}
+
+/// cmd.exe command line that removes the installed files after a short delay (the running exe cannot delete itself).
+/// Only named files are deleted, and `rmdir` removes the folder only if it is empty.
+fn uninstall_cmdline(dir: &str) -> Option<String> {
+    if !safe_for_cmd(dir) {
+        return None;
+    }
+    let mut s = String::from("ping -n 4 127.0.0.1 >nul");
+    for f in INSTALL_FILES.iter().chain(LEFTOVER_FILES.iter()) {
+        s.push_str(&format!(" & del /f /q \"{dir}\\{f}\""));
+    }
+    s.push_str(&format!(" & rmdir \"{dir}\""));
+    Some(s)
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -54,7 +97,11 @@ mod win {
     const TIMER_ID: usize = 1;
     const ID_QUIT: usize = 1;
     const ID_REVERT: usize = 2;
+    const ID_UPDATE: usize = 3;
+    const ID_INSTALL: usize = 4;
+    const ID_UNINSTALL: usize = 5;
     const ID_BASE: usize = 100; // 100 + index into choices()
+    const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -116,6 +163,13 @@ mod win {
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, ID_REVERT, wide("元に戻す / Revert").as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, ID_UPDATE, wide("更新を確認 / Check for updates").as_ptr());
+            if installed() {
+                AppendMenuW(menu, MF_STRING, ID_UNINSTALL, wide("アンインストール / Uninstall").as_ptr());
+            } else {
+                AppendMenuW(menu, MF_STRING, ID_INSTALL, wide("インストール / Install").as_ptr());
+            }
             AppendMenuW(menu, MF_STRING, ID_QUIT, wide("終了 / Quit").as_ptr());
             let mut p = POINT { x: 0, y: 0 };
             GetCursorPos(&mut p);
@@ -136,6 +190,95 @@ mod win {
         }
     }
 
+    fn notify(hwnd: HWND, text: &str) {
+        // SAFETY: modal message box with NUL-terminated UTF-16 strings.
+        unsafe {
+            MessageBoxW(hwnd, wide(text).as_ptr(), wide("x3mem").as_ptr(), MB_OK | MB_ICONINFORMATION);
+        }
+    }
+
+    fn exe_dir() -> Option<PathBuf> {
+        std::env::current_exe().ok()?.parent().map(|p| p.to_path_buf())
+    }
+
+    fn local_app_data() -> Option<String> {
+        std::env::var("LOCALAPPDATA").ok()
+    }
+
+    /// True when this tray runs from %LOCALAPPDATA%\Programs\x3mem.
+    fn installed() -> bool {
+        match (exe_dir(), local_app_data()) {
+            (Some(d), Some(l)) => is_install_dir(&d.to_string_lossy(), &l),
+            _ => false,
+        }
+    }
+
+    /// Start the signed updater (`x3mem-update.exe`, next to this tray) without a window.
+    /// It checks GitHub and verifies the Ed25519 signature, SHA-256, OS/CPU and version before replacing x3mem.exe.
+    /// Returns false when the updater is not there. The tray never downloads or runs anything itself.
+    fn start_updater() -> bool {
+        let Some(d) = exe_dir() else { return false };
+        let updater = d.join("x3mem-update.exe");
+        if !updater.exists() {
+            return false;
+        }
+        std::process::Command::new(updater).creation_flags(NO_WINDOW).spawn().is_ok()
+    }
+
+    /// Add or remove the per-user "start with Windows" entry (no administrator needed).
+    fn set_autostart(on: bool, exe: &Path) -> bool {
+        let mut c = std::process::Command::new("reg");
+        c.creation_flags(NO_WINDOW);
+        if on {
+            let Some(v) = run_value(&exe.to_string_lossy()) else { return false };
+            c.args(["add", RUN_KEY, "/v", "X3memTray", "/t", "REG_SZ", "/f"]).raw_arg(format!("/d {v}"));
+        } else {
+            c.args(["delete", RUN_KEY, "/v", "X3memTray", "/f"]);
+        }
+        c.status().map(|s| s.success()).unwrap_or(false)
+    }
+
+    /// Copy the tray and its sibling files into %LOCALAPPDATA%\Programs\x3mem and register autostart.
+    fn install_here() -> Result<PathBuf, String> {
+        let src = exe_dir().ok_or("no exe folder")?;
+        let dst = programs_dir(&local_app_data().ok_or("no LOCALAPPDATA")?);
+        std::fs::create_dir_all(&dst).map_err(|e| e.to_string())?;
+        for f in INSTALL_FILES {
+            let from = src.join(f);
+            if !from.exists() {
+                continue;
+            }
+            let tmp = dst.join(format!(".{f}.{}.tmp", std::process::id()));
+            std::fs::copy(&from, &tmp).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, dst.join(f)).map_err(|e| { let _ = std::fs::remove_file(&tmp); e.to_string() })?;
+        }
+        let tray = dst.join("x3mem-tray.exe");
+        if !tray.exists() {
+            return Err("x3mem-tray.exe was not copied".into());
+        }
+        if !set_autostart(true, &tray) {
+            return Err("could not register start-with-Windows".into());
+        }
+        Ok(dst)
+    }
+
+    /// Remove autostart and delete the installed files shortly after this process exits. Only the installed copy.
+    fn uninstall_here() -> Result<(), String> {
+        if !installed() {
+            return Err("this is not the installed copy".into());
+        }
+        let dir = exe_dir().ok_or("no exe folder")?;
+        let cmd = uninstall_cmdline(&dir.to_string_lossy()).ok_or("unsafe install path")?;
+        set_autostart(false, &dir.join("x3mem-tray.exe")); // fine if the entry is already gone
+        std::process::Command::new("cmd")
+            .creation_flags(NO_WINDOW)
+            .arg("/c")
+            .raw_arg(format!("\"{cmd}\""))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     fn run_x3mem(args: &str) {
         let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("x3mem.exe")));
         let Some(exe) = exe else { return };
@@ -150,6 +293,37 @@ mod win {
             ID_QUIT => unsafe {
                 DestroyWindow(hwnd);
             },
+            ID_UPDATE => {
+                if start_updater() {
+                    notify(hwnd, "署名つきの更新の確認を始めました。新しい版があれば x3mem 本体が入れ替わります(トレイ自身は更新しません)。\nUpdate check started. A newer signed x3mem replaces x3mem.exe; the tray itself is not updated.");
+                } else {
+                    notify(hwnd, "x3mem-update.exe がこのフォルダにありません。インストーラー(installer.exe)で入れてください。\nx3mem-update.exe is not in this folder; install with installer.exe.");
+                }
+            }
+            ID_INSTALL => {
+                if confirm(hwnd, "x3mem を %LOCALAPPDATA%\\Programs\\x3mem に入れ、Windows の起動時に自動で始めます。続けますか?\nInstall x3mem into %LOCALAPPDATA%\\Programs\\x3mem and start it with Windows?") {
+                    match install_here() {
+                        Ok(dir) => {
+                            let _ = std::process::Command::new(dir.join("x3mem-tray.exe")).spawn();
+                            notify(hwnd, "入れました。入れた版を起動して、この画面を閉じます。\nInstalled. Starting the installed copy and closing this one.");
+                            unsafe {
+                                DestroyWindow(hwnd);
+                            }
+                        }
+                        Err(e) => notify(hwnd, &format!("入れられませんでした / Install failed: {e}")),
+                    }
+                }
+            }
+            ID_UNINSTALL => {
+                if confirm(hwnd, "x3mem を削除し、自動起動をやめます。ページファイルを追加している場合は、先にメニューの「元に戻す」を実行してください。続けますか?\nRemove x3mem and stop autostart. If you added a page file, use Revert first. Continue?") {
+                    match uninstall_here() {
+                        Ok(()) => unsafe {
+                            DestroyWindow(hwnd);
+                        },
+                        Err(e) => notify(hwnd, &format!("削除できませんでした / Uninstall failed: {e}")),
+                    }
+                }
+            }
             ID_REVERT => {
                 if confirm(hwnd, "仮想メモリーの追加設定を元に戻します。管理者の確認が出ます。再起動が必要です。続けますか?\nRevert the added page file? An administrator prompt appears and a reboot is needed.") {
                     run_x3mem("revert --confirm");
@@ -202,6 +376,7 @@ mod win {
                 return;
             }
             Shell_NotifyIconW(NIM_ADD, &icon_data(hwnd));
+            start_updater(); // check for a newer signed x3mem at every start (does nothing if the updater is absent)
             SetTimer(hwnd, TIMER_ID, 5000, None); // refresh the figures every 5 s
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -239,6 +414,34 @@ mod tests {
         let small = choices(4096); // max 8192
         assert_eq!(small, vec![4096, 8192]);
         assert!(c.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn install_dir_detection() {
+        let local = r"C:\Users\a b\AppData\Local";
+        assert!(is_install_dir(r"C:\Users\a b\AppData\Local\Programs\x3mem", local));
+        assert!(is_install_dir(r"c:\users\A B\appdata\local\programs\X3MEM\", local));
+        assert!(!is_install_dir(r"F:\sandbox\x3mem-tray-build\target\release", local));
+        assert!(!is_install_dir(r"C:\Users\a b\AppData\Local\Programs\x3mem-old", local));
+    }
+
+    #[test]
+    fn unsafe_paths_never_reach_a_command_line() {
+        for bad in ["C:\\a&calc", "C:\\a\"b", "C:\\%TEMP%", "C:\\a^b", "C:\\a|b", ""] {
+            assert!(run_value(bad).is_none(), "{bad}");
+            assert!(uninstall_cmdline(bad).is_none(), "{bad}");
+        }
+        assert_eq!(run_value(r"C:\Users\a b\x3mem-tray.exe").unwrap(), r#""C:\Users\a b\x3mem-tray.exe""#);
+    }
+
+    #[test]
+    fn uninstall_deletes_only_named_files_and_an_empty_dir() {
+        let c = uninstall_cmdline(r"C:\Users\a b\AppData\Local\Programs\x3mem").unwrap();
+        assert!(c.starts_with("ping -n 4"));
+        assert!(c.contains(r#"del /f /q "C:\Users\a b\AppData\Local\Programs\x3mem\x3mem-tray.exe""#));
+        assert!(c.contains("x3mem.pub") && c.contains("x3mem.previous"));
+        assert!(c.ends_with(r#"rmdir "C:\Users\a b\AppData\Local\Programs\x3mem""#));
+        assert!(!c.contains("*") && !c.contains("rd /s") && !c.contains("rmdir /s"));
     }
 
     #[test]
