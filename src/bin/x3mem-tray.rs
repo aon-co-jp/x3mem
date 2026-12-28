@@ -76,6 +76,90 @@ fn status_text(phys_total: u64, phys_avail: u64, virt_total: u64, virt_avail: u6
     )
 }
 
+/// Where a model of a given size would run, fastest first.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Fit {
+    /// Fits in free VRAM (with working space).
+    Vram,
+    /// Fits in VRAM plus free real memory: layers are split, no disk paging.
+    VramAndRam,
+    /// Fits only if the virtual memory (page file) is used: loads, but pages to disk and is slow.
+    NeedsVirtual,
+    /// Does not fit even with the page file; `missing_mib` more would be needed.
+    TooBig { missing_mib: u64 },
+}
+
+/// Working space on top of the weights (context cache, buffers): 10 %.
+fn model_need_mib(model_mib: u64) -> u64 {
+    model_mib + model_mib / 10
+}
+
+/// Judge a model of `model_mib` MiB against free VRAM, free real memory and free virtual memory (all MiB).
+/// A rough guide: it does not know the quantisation scheme, the runtime or what else is running.
+fn fit(model_mib: u64, vram_free: u64, ram_avail: u64, virt_avail: u64) -> Fit {
+    let need = model_need_mib(model_mib);
+    if need <= vram_free {
+        Fit::Vram
+    } else if need <= vram_free.saturating_add(ram_avail) {
+        Fit::VramAndRam
+    } else if need <= vram_free.saturating_add(ram_avail).saturating_add(virt_avail) {
+        Fit::NeedsVirtual
+    } else {
+        Fit::TooBig { missing_mib: need - vram_free.saturating_add(ram_avail).saturating_add(virt_avail) }
+    }
+}
+
+/// Extra page file to add so the model fits, rounded up to whole GiB, or None when it already fits or the
+/// extra would exceed `max_add` (the tray's maximum for this PC).
+fn recommended_add_mib(model_mib: u64, vram_free: u64, ram_avail: u64, virt_avail: u64, max_add: u32) -> Option<u32> {
+    match fit(model_mib, vram_free, ram_avail, virt_avail) {
+        Fit::TooBig { missing_mib } => {
+            let rounded = missing_mib.div_ceil(1024) * 1024;
+            (rounded <= max_add as u64).then_some(rounded.max(256) as u32)
+        }
+        _ => None,
+    }
+}
+
+/// Typical 4-bit model sizes in GiB (rough, by parameter count).
+const MODEL_PRESETS: [(&str, f64); 7] =
+    [("7B", 4.5), ("13B", 8.0), ("32B", 20.0), ("70B", 40.0), ("120B", 70.0), ("235B", 130.0), ("405B", 230.0)];
+
+fn fit_label(f: Fit, add_hint: Option<u32>) -> String {
+    match f {
+        Fit::Vram => "◎ VRAMに載る(速い) / fits in VRAM (fast)".to_string(),
+        Fit::VramAndRam => "○ VRAM+実メモリーに載る / fits in VRAM + RAM".to_string(),
+        Fit::NeedsVirtual => "△ 仮想メモリーを使えば載る(遅い) / fits with the page file (slow)".to_string(),
+        Fit::TooBig { missing_mib } => match add_hint {
+            Some(add) => format!(
+                "× 今は載らない。仮想メモリーを +{} にすれば載る / does not fit now; add {} of page file",
+                gib(add as u64),
+                gib(add as u64)
+            ),
+            None => format!("× この PC の上限でも載らない(あと {}) / does not fit even at the maximum (short by {})", gib(missing_mib), gib(missing_mib)),
+        },
+    }
+}
+
+/// The text of the "will this model fit" report. All sizes in MiB.
+fn fit_report(vram_free: Option<u64>, ram_avail: u64, virt_avail: u64, max_add: u32) -> String {
+    let v = vram_free.unwrap_or(0);
+    let mut out = format!(
+        "空き VRAM: {} / 空き実メモリー: {} / 空き仮想メモリー: {}\nFree VRAM / RAM / page file\n{}\n\n",
+        vram_free.map(gib).unwrap_or_else(|| "不明(nvidia-smi なし)".into()),
+        gib(ram_avail),
+        gib(virt_avail),
+        "モデルの大きさは 4bit 量子化の目安です / sizes are rough 4-bit figures"
+    );
+    for (name, g) in MODEL_PRESETS {
+        let m = (g * 1024.0) as u64;
+        let f = fit(m, v, ram_avail, virt_avail);
+        let hint = recommended_add_mib(m, v, ram_avail, virt_avail, max_add);
+        out.push_str(&format!("{name} (約{g} GiB): {}\n", fit_label(f, hint)));
+    }
+    out
+}
+
 fn apply_args(add_mib: u32) -> String {
     format!("apply --add-mib {add_mib} --confirm")
 }
@@ -143,6 +227,7 @@ mod win {
     const ID_UPDATE: usize = 3;
     const ID_INSTALL: usize = 4;
     const ID_UNINSTALL: usize = 5;
+    const ID_FIT: usize = 6;
     const ID_BASE: usize = 100; // 100 + index into choices()
     const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW
 
@@ -207,6 +292,7 @@ mod win {
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, ID_REVERT, wide("元に戻す / Revert").as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, ID_FIT, wide("LLMが載るか調べる / Will my LLM fit?").as_ptr());
             AppendMenuW(menu, MF_STRING, ID_UPDATE, wide("更新を確認 / Check for updates").as_ptr());
             if installed() {
                 AppendMenuW(menu, MF_STRING, ID_UNINSTALL, wide("アンインストール / Uninstall").as_ptr());
@@ -333,6 +419,16 @@ mod win {
         edition_cap_mib(&parse_edition_id(&out))
     }
 
+    /// Free VRAM of the first NVIDIA GPU in MiB, through nvidia-smi when it is installed.
+    fn vram_free_mib() -> Option<u64> {
+        let out = std::process::Command::new("nvidia-smi")
+            .creation_flags(NO_WINDOW)
+            .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout).lines().next()?.trim().parse().ok()
+    }
+
     fn run_x3mem(args: &str) {
         let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("x3mem.exe")));
         let Some(exe) = exe else { return };
@@ -347,6 +443,13 @@ mod win {
             ID_QUIT => unsafe {
                 DestroyWindow(hwnd);
             },
+            ID_FIT => {
+                let (pt, pa, _vt, va) = memory();
+                let _ = pt;
+                const MIB: u64 = 1024 * 1024;
+                let max_add = max_add_mib(pt / MIB, edition_cap());
+                notify(hwnd, &fit_report(vram_free_mib(), pa / MIB, va / MIB, max_add));
+            }
             ID_UPDATE => {
                 if start_updater() {
                     notify(hwnd, "署名つきの更新の確認を始めました。新しい版があれば x3mem 本体が入れ替わります(トレイ自身は更新しません)。\nUpdate check started. A newer signed x3mem replaces x3mem.exe; the tray itself is not updated.");
@@ -493,6 +596,42 @@ mod tests {
         assert!(big.contains(&(512 * 1024)) && big.contains(&(2048 * 1024)));
         assert_eq!(choices(4 * G, PRO), vec![4096, 8192]);
         assert!(big.windows(2).all(|w| w[0] < w[1]));
+    }
+
+
+    #[test]
+    fn fit_picks_the_fastest_place_that_holds_the_model() {
+        const G: u64 = 1024;
+        // 7B 4-bit ~ 4.5 GiB; 8 GiB VRAM free
+        assert_eq!(fit(4608, 8 * G, 20 * G, 50 * G), Fit::Vram);
+        // 70B ~ 40 GiB; 8 GiB VRAM + 24 GiB free RAM = 32 < 44 needed; page file 100 GiB free
+        assert_eq!(fit(40 * G, 8 * G, 24 * G, 100 * G), Fit::NeedsVirtual);
+        // 70B with 48 GiB free RAM
+        assert_eq!(fit(40 * G, 8 * G, 48 * G, 0), Fit::VramAndRam);
+        // no GPU: 7B in 16 GiB RAM
+        assert_eq!(fit(4608, 0, 16 * G, 0), Fit::VramAndRam);
+    }
+
+    #[test]
+    fn too_big_reports_the_shortfall_and_a_page_file_size() {
+        const G: u64 = 1024;
+        // 130 GiB model needs 143 GiB; have 8 + 24 + 50 = 82 -> short 61 GiB
+        let f = fit(130 * G, 8 * G, 24 * G, 50 * G);
+        assert_eq!(f, Fit::TooBig { missing_mib: 61 * G });
+        assert_eq!(recommended_add_mib(130 * G, 8 * G, 24 * G, 50 * G, 128 * 1024), Some(61 * 1024));
+        // the PC's maximum is smaller than needed: no recommendation
+        assert_eq!(recommended_add_mib(130 * G, 8 * G, 24 * G, 50 * G, 32 * 1024), None);
+        // already fits: no recommendation
+        assert_eq!(recommended_add_mib(4608, 8 * G, 0, 0, 128 * 1024), None);
+    }
+
+    #[test]
+    fn report_lists_every_preset() {
+        let r = fit_report(None, 16 * 1024, 0, 128 * 1024);
+        for (name, _) in MODEL_PRESETS {
+            assert!(r.contains(name), "{name}");
+        }
+        assert!(r.contains("不明"));
     }
 
     #[test]

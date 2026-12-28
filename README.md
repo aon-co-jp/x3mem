@@ -280,3 +280,8 @@ Apache-2.0
 - Installed RAM under 8 GiB: up to 2 x RAM. 8 GiB or more: up to 128 GiB. 64 GiB or more: up to 256 GiB. 128 GiB or more: up to what the edition allows (512 GiB and above, if CPU, board and OS support it).
 - Edition caps (read from the registry): Home 128 GiB, Pro/Education 2 TiB, Pro for Workstations/Enterprise 6 TiB; unknown editions get the Home limit. `x3mem apply` now accepts up to 6 TiB (6291456 MiB).
 - Not verified on hardware; the edition limits are the figures given by the owner, these are the Microsoft physical-RAM limits per edition, used here as the page-file cap by the owner's design.
+
+### Tray: "Will my LLM fit?" (2026-12-28)
+- Menu item "LLMが載るか調べる / Will my LLM fit?" shows, for 7B to 405B models (rough 4-bit sizes, plus 10 % working space), whether each fits in free VRAM, in VRAM + free RAM, only with the page file (slow), or not at all, and how much page file to add (within this PC's maximum).
+- Free VRAM is read with `nvidia-smi` when it is installed (first NVIDIA GPU); otherwise it is reported as unknown and counted as 0.
+- Honest limits: a rough guide, not a measurement. Quantisation, runtime and other running programs change the real numbers. A model that fits only with the page file loads but runs slowly. On Windows the VRAM overflow size is managed by the GPU driver and cannot be set by x3mem; VRAM swap (`x3mem vram`) is a Linux-only experiment. For layer placement between GPU and CPU use `x3mem-llm plan/tune`. Not run on real Windows hardware yet.
