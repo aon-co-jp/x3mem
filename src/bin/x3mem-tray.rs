@@ -8,17 +8,59 @@
 //! A reboot is needed afterwards (same as `x3mem apply`). Not yet run on real Windows hardware.
 #![cfg_attr(windows, windows_subsystem = "windows")] // GUI app: no console window opens
 
-/// Largest additional size x3mem offers: 2 x physical RAM (total 3 x RAM), within x3mem's own 256..=1048576 MiB.
-fn max_add_mib(physical_mib: u64) -> u32 {
-    (physical_mib.saturating_mul(2)).clamp(256, 1_048_576) as u32
+/// What the Windows edition allows for the added page file, in MiB (Home 128 GiB, Pro/Enterprise 2 TiB,
+/// Pro for Workstations 6 TiB). `edition_id` is the registry value EditionID; unknown editions get the Home limit.
+fn edition_cap_mib(edition_id: &str) -> u32 {
+    const GIB: u32 = 1024;
+    let e = edition_id.to_ascii_lowercase();
+    if e.contains("workstation") {
+        6144 * GIB
+    } else if e.contains("core") {
+        128 * GIB
+    } else if e.contains("professional") || e.contains("enterprise") || e.contains("education") {
+        2048 * GIB
+    } else {
+        128 * GIB
+    }
 }
 
+/// Largest additional size x3mem offers, in MiB. By installed RAM: under 8 GiB 2 x RAM (as before);
+/// 8 GiB or more 128 GiB; 64 GiB or more 256 GiB; 128 GiB or more as far as the edition allows
+/// (512 GiB and up, if CPU, board and OS support it). Always capped by the edition and x3mem's own limit.
+fn max_add_mib(physical_mib: u64, edition_cap: u32) -> u32 {
+    const GIB: u64 = 1024;
+    let by_ram: u64 = if physical_mib >= 128 * GIB {
+        u64::MAX
+    } else if physical_mib >= 64 * GIB {
+        256 * GIB
+    } else if physical_mib >= 8 * GIB {
+        128 * GIB
+    } else {
+        physical_mib.saturating_mul(2)
+    };
+    by_ram.min(edition_cap as u64).clamp(256, MAX_ADD_MIB as u64) as u32
+}
+
+/// x3mem.exe's own limit for `apply --add-mib` (6 TiB).
+const MAX_ADD_MIB: u32 = 6 * 1024 * 1024;
+
 /// Menu presets in MiB that fit under the maximum, ascending, ending with the maximum itself.
-fn choices(physical_mib: u64) -> Vec<u32> {
-    let max = max_add_mib(physical_mib);
-    let mut v: Vec<u32> = [4096u32, 8192, 16384, 32768, 65536, 131072, 262144].into_iter().filter(|&n| n < max).collect();
+fn choices(physical_mib: u64, edition_cap: u32) -> Vec<u32> {
+    let max = max_add_mib(physical_mib, edition_cap);
+    let gib_list = [4u32, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
+    let mut v: Vec<u32> = gib_list.into_iter().map(|g| g * 1024).filter(|&n| n < max).collect();
     v.push(max);
     v
+}
+
+/// Windows edition id from the registry (e.g. "Professional", "Core", "ProfessionalWorkstation").
+fn parse_edition_id(reg_output: &str) -> String {
+    reg_output
+        .lines()
+        .find(|l| l.trim_start().starts_with("EditionID"))
+        .and_then(|l| l.split_whitespace().last())
+        .unwrap_or("")
+        .to_string()
 }
 
 fn gib(mib: u64) -> String {
@@ -152,7 +194,7 @@ mod win {
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&real).as_ptr());
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&virt).as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            let list = choices(pt / (1024 * 1024));
+            let list = choices(pt / (1024 * 1024), edition_cap());
             let last = list.len() - 1;
             for (i, mib) in list.iter().enumerate() {
                 let label = if i == last {
@@ -280,6 +322,17 @@ mod win {
             .map_err(|e| e.to_string())
     }
 
+    /// Edition limit read from the registry (EditionID); the Home limit when unreadable.
+    fn edition_cap() -> u32 {
+        let out = std::process::Command::new("reg")
+            .creation_flags(NO_WINDOW)
+            .args([r"query", r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "/v", "EditionID"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        edition_cap_mib(&parse_edition_id(&out))
+    }
+
     fn run_x3mem(args: &str) {
         let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("x3mem.exe")));
         let Some(exe) = exe else { return };
@@ -399,22 +452,46 @@ fn main() {
 mod tests {
     use super::*;
 
+    const G: u64 = 1024; // MiB per GiB
+    const PRO: u32 = 2048 * 1024;
+    const HOME: u32 = 128 * 1024;
+    const WS: u32 = 6144 * 1024;
+
     #[test]
-    fn max_is_twice_ram_within_limits() {
-        assert_eq!(max_add_mib(32 * 1024), 65536);
-        assert_eq!(max_add_mib(100), 256);
-        assert_eq!(max_add_mib(u64::MAX), 1_048_576);
+    fn edition_limits() {
+        assert_eq!(edition_cap_mib("Core"), HOME);
+        assert_eq!(edition_cap_mib("CoreSingleLanguage"), HOME);
+        assert_eq!(edition_cap_mib("Professional"), PRO);
+        assert_eq!(edition_cap_mib("Enterprise"), PRO);
+        assert_eq!(edition_cap_mib("ProfessionalWorkstation"), WS);
+        assert_eq!(edition_cap_mib(""), HOME); // unknown: the safe limit
+        assert_eq!(parse_edition_id("    EditionID    REG_SZ    Professional\r\n"), "Professional");
+    }
+
+    #[test]
+    fn max_follows_ram_tiers_and_edition() {
+        assert_eq!(max_add_mib(4 * G, PRO), 8 * 1024); // under 8 GiB: 2 x RAM
+        assert_eq!(max_add_mib(8 * G, PRO), 128 * 1024);
+        assert_eq!(max_add_mib(16 * G, HOME), 128 * 1024);
+        assert_eq!(max_add_mib(32 * G, PRO), 128 * 1024);
+        assert_eq!(max_add_mib(32 * G, HOME), 128 * 1024);
+        assert_eq!(max_add_mib(64 * G, PRO), 256 * 1024);
+        assert_eq!(max_add_mib(64 * G, HOME), 128 * 1024); // Home caps at 128 GiB
+        assert_eq!(max_add_mib(128 * G, PRO), PRO);
+        assert_eq!(max_add_mib(128 * G, WS), WS);
+        assert_eq!(max_add_mib(128 * G, HOME), HOME);
+        assert_eq!(max_add_mib(100, PRO), 256);
     }
 
     #[test]
     fn choices_end_with_max_and_stay_below_it() {
-        let c = choices(32 * 1024);
-        assert_eq!(c, vec![4096, 8192, 16384, 32768, 65536]);
-        let big = choices(256 * 1024); // max 524288: all presets fit below it
-        assert_eq!(big, vec![4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288]);
-        let small = choices(4096); // max 8192
-        assert_eq!(small, vec![4096, 8192]);
-        assert!(c.windows(2).all(|w| w[0] < w[1]));
+        let c = choices(32 * G, PRO);
+        assert_eq!(c, vec![4096, 8192, 16384, 32768, 65536, 131072]);
+        let big = choices(256 * G, WS);
+        assert_eq!(*big.last().unwrap(), WS);
+        assert!(big.contains(&(512 * 1024)) && big.contains(&(2048 * 1024)));
+        assert_eq!(choices(4 * G, PRO), vec![4096, 8192]);
+        assert!(big.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]

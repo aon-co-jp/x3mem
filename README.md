@@ -275,3 +275,8 @@ Apache-2.0
 - At every start the tray runs the sibling `x3mem-update.exe` (the existing signed updater: Ed25519 signature, SHA-256, OS/CPU/ABI check). The tray downloads and runs nothing itself; it does nothing if the updater is absent. The updater replaces `x3mem.exe`, not the tray.
 - Menu: "Check for updates", "Install" (copies the tray, x3mem.exe, x3mem-update.exe, x3mem.pub to `%LOCALAPPDATA%\Programs\x3mem` and adds a per-user Run entry; after confirmation) or, when running from there, "Uninstall" (removes autostart and only the named files, then the folder if empty; after confirmation). Run "Revert" first if you added a page file.
 - Honest limits: unit tests (path detection, command-line safety, delete list) pass on Linux and the Windows build compiles, but it has not been run on real Windows. Updates need a published signed release.
+
+### Tray: page-file maximum by RAM and Windows edition (2026-12-28)
+- Installed RAM under 8 GiB: up to 2 x RAM. 8 GiB or more: up to 128 GiB. 64 GiB or more: up to 256 GiB. 128 GiB or more: up to what the edition allows (512 GiB and above, if CPU, board and OS support it).
+- Edition caps (read from the registry): Home 128 GiB, Pro/Enterprise/Education 2 TiB, Pro for Workstations 6 TiB; unknown editions get the Home limit. `x3mem apply` now accepts up to 6 TiB (6291456 MiB).
+- Not verified on hardware; the edition limits are the figures given by the owner, not re-checked against Microsoft documentation.
