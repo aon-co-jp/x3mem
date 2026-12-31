@@ -242,6 +242,17 @@ mod win {
         }
     }
 
+    /// Show a report as a text file in Notepad, so it can be selected with the mouse and copied.
+    fn show_copyable(hwnd: HWND, text: &str) {
+        let path = std::env::temp_dir().join("x3mem-llm-fit.txt");
+        // A BOM and CRLF let every version of Notepad show Japanese and line breaks.
+        let body = format!("\u{feff}{}\r\n", text.replace("\r\n", "\n").replace('\n', "\r\n"));
+        if std::fs::write(&path, body).is_ok() && std::process::Command::new("notepad.exe").arg(&path).spawn().is_ok() {
+            return;
+        }
+        notify(hwnd, text);
+    }
+
     fn exe_dir() -> Option<PathBuf> {
         std::env::current_exe().ok()?.parent().map(|p| p.to_path_buf())
     }
@@ -448,13 +459,14 @@ mod win {
                     gpu_gbps: VRAM_GBPS,
                     ram_gbps: None,
                 };
-                notify(hwnd, &fit_report(&sp, max_add));
+                show_copyable(hwnd, &fit_report(&sp, max_add));
             }
             ID_UPDATE => {
                 if start_updater() {
                     notify(hwnd, "署名つきの更新の確認を始めました。新しい版があれば x3mem 本体が入れ替わります(トレイ自身は更新しません)。\nUpdate check started. A newer signed x3mem replaces x3mem.exe; the tray itself is not updated.");
                 } else {
-                    notify(hwnd, "x3mem-update.exe がこのフォルダにありません。インストーラー(installer.exe)で入れてください。\nx3mem-update.exe is not in this folder; install with installer.exe.");
+                    notify(hwnd, concat!("この版(x3mem ", env!("CARGO_PKG_VERSION"), ")には、自動更新がまだありません。そのまま使えます。\n新しい版を受け取ったら、その x3mem-tray.exe を起動して「インストール」を選ぶと置き換わります。\nAutomatic update is not available yet; you can keep using this version. To upgrade, run a newer x3mem-tray.exe and choose Install."));
+
                 }
             }
             ID_INSTALL => {
